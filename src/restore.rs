@@ -43,21 +43,42 @@ pub fn restore_session(
 ) -> Result<RestoreReport, RestoreError> {
     let mut report = RestoreReport::default();
 
-    // Fetch current windows once to detect already-running duplicates.
-    let mut existing_counts: HashMap<(String, i32), usize> = HashMap::new();
+    // Fetch current windows once to detect already-running duplicates
+    // (preserving their addresses so they can still anchor tiled splits).
+    let mut existing_windows: HashMap<(String, i32), Vec<String>> = HashMap::new();
     if !dry_run {
         if let Ok(current) = hyprctl.get_clients() {
-            for c in &current {
-                *existing_counts
-                    .entry((c.class.clone(), c.workspace.id))
-                    .or_insert(0) += 1;
+            for c in current {
+                existing_windows
+                    .entry((c.class, c.workspace.id))
+                    .or_default()
+                    .push(c.address);
             }
         }
     }
 
     // Detect if profile-based Brave restore applies.
-    let has_brave_profiles =
-        !session.brave_profiles.is_empty() && config.apps.contains_key("brave-browser");
+    let brave_config = config.apps.get("brave-browser");
+    let brave_default_ws = brave_config.and_then(|c| c.default_workspace).unwrap_or(1);
+    let brave_profile_ws = brave_config.and_then(|c| c.profile_workspaces.as_ref());
+    let brave_profiles_to_restore: Vec<&crate::session::BraveProfile> = if brave_config.is_some() {
+        session
+            .brave_profiles
+            .iter()
+            .filter(|p| {
+                session.workspace.is_none_or(|target_ws| {
+                    let ws = brave_profile_ws
+                        .and_then(|m| m.get(&p.directory))
+                        .copied()
+                        .unwrap_or(brave_default_ws);
+                    ws == target_ws
+                })
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let has_brave_profiles = !brave_profiles_to_restore.is_empty();
 
     // Group by workspace (BTreeMap gives us sorted workspace order for free).
     let mut by_workspace: BTreeMap<i32, Vec<&SessionClient>> = BTreeMap::new();
@@ -68,89 +89,74 @@ pub fn restore_session(
             .push(client);
     }
 
-    for (ws, mut clients) in by_workspace {
-        // Sort within each workspace: top row first, then left-to-right.
-        clients.sort_by(|a, b| a.at[1].cmp(&b.at[1]).then(a.at[0].cmp(&b.at[0])));
+    let mut dry_run_counter = 0usize;
+
+    for (_ws, clients) in by_workspace {
+        let mut tiled: Vec<&SessionClient> = Vec::new();
+        let mut floating: Vec<&SessionClient> = Vec::new();
 
         for client in clients {
             // Skip brave-browser windows when profiles are available (handled after main loop).
             if has_brave_profiles && client.class == "brave-browser" {
                 continue;
             }
-
-            if dry_run {
-                let cmds = build_dispatch_commands(client);
-                report.details.push(format!(
-                    "[dry-run] ws={} {} → {}",
-                    ws, client.class, client.launch.command
-                ));
-                for cmd in &cmds {
-                    report.details.push(format!("  hyprctl dispatch {cmd}"));
-                }
-                report.restored += 1;
-                continue;
+            if client.floating {
+                floating.push(client);
+            } else {
+                tiled.push(client);
             }
+        }
 
-            // Count-based duplicate detection: skip if enough instances already exist.
-            let key = (client.class.clone(), client.workspace);
-            if let Some(count) = existing_counts.get_mut(&key) {
-                if *count > 0 {
-                    let msg = format!("SKIP: {} already on ws={}", client.class, client.workspace);
-                    report.details.push(msg);
-                    report.skipped += 1;
-                    *count -= 1;
-                    continue;
-                }
-            }
+        // Restore tiled windows using a BSP split tree reconstructed from their
+        // saved geometry so Hyprland's dwindle layout reproduces the original
+        // splits (e.g. 2x2 grids, stacked columns, custom split ratios).
+        if let Some(tree) = build_bsp_tree(&tiled) {
+            let mut ctx = RestoreCtx {
+                hyprctl,
+                config,
+                dry_run,
+                verbose,
+                existing_windows: &mut existing_windows,
+                report: &mut report,
+                dry_run_counter: &mut dry_run_counter,
+            };
+            let root_client = first_leaf(&tree);
+            let root_anchor = restore_one_client(root_client, None, &mut ctx);
+            expand_bsp_node(&tree, root_anchor, &mut ctx);
+        }
 
-            // Validate the binary is available before attempting to spawn.
-            if which::which(&client.launch.command).is_err() {
-                let msg = format!(
-                    "SKIP: binary '{}' not found for {}",
-                    client.launch.command, client.class
-                );
-                if verbose {
-                    report.details.push(msg);
-                }
-                report.skipped += 1;
-                continue;
-            }
-
-            match restore_single_client(client, hyprctl, config, verbose) {
-                Ok(msg) => {
-                    if verbose {
-                        report.details.push(msg);
-                    }
-                    report.restored += 1;
-                }
-                Err(e) => {
-                    let msg = format!("FAIL: {} — {e}", client.class);
-                    report.details.push(msg);
-                    report.failed += 1;
-                }
-            }
+        // Restore floating windows after tiled windows (top-to-bottom, left-to-right).
+        floating.sort_by(|a, b| a.at[1].cmp(&b.at[1]).then(a.at[0].cmp(&b.at[0])));
+        for client in floating {
+            let mut ctx = RestoreCtx {
+                hyprctl,
+                config,
+                dry_run,
+                verbose,
+                existing_windows: &mut existing_windows,
+                report: &mut report,
+                dry_run_counter: &mut dry_run_counter,
+            };
+            let _ = restore_one_client(client, None, &mut ctx);
         }
     }
 
     // Restore Brave profiles (one window per profile).
     if has_brave_profiles {
-        let brave_config = config.apps.get("brave-browser");
         let binary = brave_config
             .and_then(|c| c.binary.clone())
             .unwrap_or_else(|| "brave".to_string());
-        let default_ws = brave_config.and_then(|c| c.default_workspace).unwrap_or(1);
-        let profile_ws = brave_config.and_then(|c| c.profile_workspaces.as_ref());
 
         if !dry_run && which::which(&binary).is_err() {
             let msg = format!("SKIP: binary '{}' not found for Brave profiles", binary);
             report.details.push(msg);
-            report.skipped += session.brave_profiles.len();
+            report.skipped += brave_profiles_to_restore.len();
         } else {
-            for profile in &session.brave_profiles {
-                let ws = profile_ws
+            for profile in &brave_profiles_to_restore {
+                let ws = brave_profile_ws
                     .and_then(|m| m.get(&profile.directory))
                     .copied()
-                    .unwrap_or(default_ws);
+                    .unwrap_or(brave_default_ws);
 
                 if dry_run {
                     report.details.push(format!(
@@ -245,20 +251,333 @@ pub fn restore_session(
     Ok(report)
 }
 
+// ── BSP tiled layout reconstruction ─────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitAxis {
+    /// Left | Right split (new window placed to the right via `preselect r`).
+    Vertical,
+    /// Top / Bottom split (new window placed below via `preselect d`).
+    Horizontal,
+}
+
+impl SplitAxis {
+    fn preselect_dir(self) -> &'static str {
+        match self {
+            SplitAxis::Vertical => "r",
+            SplitAxis::Horizontal => "d",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum BspNode<'a> {
+    Leaf(&'a SessionClient),
+    Split {
+        axis: SplitAxis,
+        /// Hyprland dwindle splitratio in `[0.1, 1.9]` (`1.0` = 50/50 split).
+        ratio: f32,
+        first: Box<BspNode<'a>>,
+        second: Box<BspNode<'a>>,
+    },
+}
+
+fn first_leaf<'a>(node: &'a BspNode<'a>) -> &'a SessionClient {
+    match node {
+        BspNode::Leaf(c) => c,
+        BspNode::Split { first, .. } => first_leaf(first),
+    }
+}
+
+/// Reconstruct a binary space partition (dwindle split tree) from tiled window
+/// rectangles on a single workspace.
+fn build_bsp_tree<'a>(clients: &[&'a SessionClient]) -> Option<BspNode<'a>> {
+    if clients.is_empty() {
+        return None;
+    }
+    if clients.len() == 1 {
+        return Some(BspNode::Leaf(clients[0]));
+    }
+
+    // Pixel tolerance when checking whether a cut line separates two halves
+    // without crossing through any window's interior.
+    const TOL: i32 = 4;
+
+    struct CutCandidate<'a> {
+        axis: SplitAxis,
+        ratio: f32,
+        balance_err: f32,
+        first: Vec<&'a SessionClient>,
+        second: Vec<&'a SessionClient>,
+    }
+
+    let mut best_cut: Option<CutCandidate<'a>> = None;
+
+    let min_x = clients.iter().map(|c| c.at[0]).min().unwrap_or(0);
+    let max_x = clients
+        .iter()
+        .map(|c| c.at[0] + c.size[0])
+        .max()
+        .unwrap_or(0);
+    let min_y = clients.iter().map(|c| c.at[1]).min().unwrap_or(0);
+    let max_y = clients
+        .iter()
+        .map(|c| c.at[1] + c.size[1])
+        .max()
+        .unwrap_or(0);
+
+    // Candidate vertical cuts (left | right) at each client's right edge.
+    let mut x_edges: Vec<i32> = clients.iter().map(|c| c.at[0] + c.size[0]).collect();
+    x_edges.sort_unstable();
+    x_edges.dedup();
+    for cut in x_edges {
+        let left: Vec<&'a SessionClient> = clients
+            .iter()
+            .copied()
+            .filter(|c| c.at[0] + c.size[0] <= cut + TOL)
+            .collect();
+        let right: Vec<&'a SessionClient> = clients
+            .iter()
+            .copied()
+            .filter(|c| c.at[0] >= cut - TOL)
+            .collect();
+        if !left.is_empty() && !right.is_empty() && left.len() + right.len() == clients.len() {
+            let left_max = left.iter().map(|c| c.at[0] + c.size[0]).max().unwrap();
+            let right_min = right.iter().map(|c| c.at[0]).min().unwrap();
+            let mid = (left_max + right_min) as f32 / 2.0;
+            let span = (max_x - min_x).max(1) as f32;
+            let frac = ((mid - min_x as f32) / span).clamp(0.05, 0.95);
+            let ratio = (frac * 2.0).clamp(0.1, 1.9);
+            let balance_err = (frac - 0.5).abs();
+            if best_cut
+                .as_ref()
+                .is_none_or(|b| balance_err < b.balance_err - 1e-4)
+            {
+                best_cut = Some(CutCandidate {
+                    axis: SplitAxis::Vertical,
+                    ratio,
+                    balance_err,
+                    first: left,
+                    second: right,
+                });
+            }
+        }
+    }
+
+    // Candidate horizontal cuts (top / bottom) at each client's bottom edge.
+    let mut y_edges: Vec<i32> = clients.iter().map(|c| c.at[1] + c.size[1]).collect();
+    y_edges.sort_unstable();
+    y_edges.dedup();
+    for cut in y_edges {
+        let top: Vec<&'a SessionClient> = clients
+            .iter()
+            .copied()
+            .filter(|c| c.at[1] + c.size[1] <= cut + TOL)
+            .collect();
+        let bottom: Vec<&'a SessionClient> = clients
+            .iter()
+            .copied()
+            .filter(|c| c.at[1] >= cut - TOL)
+            .collect();
+        if !top.is_empty() && !bottom.is_empty() && top.len() + bottom.len() == clients.len() {
+            let top_max = top.iter().map(|c| c.at[1] + c.size[1]).max().unwrap();
+            let bottom_min = bottom.iter().map(|c| c.at[1]).min().unwrap();
+            let mid = (top_max + bottom_min) as f32 / 2.0;
+            let span = (max_y - min_y).max(1) as f32;
+            let frac = ((mid - min_y as f32) / span).clamp(0.05, 0.95);
+            let ratio = (frac * 2.0).clamp(0.1, 1.9);
+            let balance_err = (frac - 0.5).abs();
+            if best_cut
+                .as_ref()
+                .is_none_or(|b| balance_err < b.balance_err - 1e-4)
+            {
+                best_cut = Some(CutCandidate {
+                    axis: SplitAxis::Horizontal,
+                    ratio,
+                    balance_err,
+                    first: top,
+                    second: bottom,
+                });
+            }
+        }
+    }
+
+    if let Some(cut) = best_cut {
+        let first = build_bsp_tree(&cut.first)?;
+        let second = build_bsp_tree(&cut.second)?;
+        Some(BspNode::Split {
+            axis: cut.axis,
+            ratio: cut.ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        })
+    } else {
+        // Fallback if windows overlap or lack a clean guillotine cut:
+        // sort top-to-bottom, left-to-right and chain splits.
+        let mut sorted = clients.to_vec();
+        sorted.sort_by(|a, b| a.at[1].cmp(&b.at[1]).then(a.at[0].cmp(&b.at[0])));
+        let first = BspNode::Leaf(sorted[0]);
+        let second = build_bsp_tree(&sorted[1..])?;
+        let axis = if sorted[1].at[1] > sorted[0].at[1] + sorted[0].size[1] / 2 {
+            SplitAxis::Horizontal
+        } else {
+            SplitAxis::Vertical
+        };
+        Some(BspNode::Split {
+            axis,
+            ratio: 1.0,
+            first: Box::new(first),
+            second: Box::new(second),
+        })
+    }
+}
+
+struct RestoreCtx<'a> {
+    hyprctl: &'a dyn HyprctlClient,
+    config: &'a Config,
+    dry_run: bool,
+    verbose: bool,
+    existing_windows: &'a mut HashMap<(String, i32), Vec<String>>,
+    report: &'a mut RestoreReport,
+    dry_run_counter: &'a mut usize,
+}
+
+fn expand_bsp_node(node: &BspNode<'_>, first_anchor: Option<String>, ctx: &mut RestoreCtx<'_>) {
+    let BspNode::Split {
+        axis,
+        ratio,
+        first,
+        second,
+    } = node
+    else {
+        return;
+    };
+
+    let second_client = first_leaf(second);
+    let preselect = first_anchor.as_deref().map(|addr| (addr, *axis));
+    let second_anchor = restore_one_client(second_client, preselect, ctx);
+
+    // Apply non-default split ratio while this split node is still the
+    // immediate parent of `first_anchor` (before subdividing `first`).
+    if let (Some(ref anchor), Some(_)) = (&first_anchor, &second_anchor) {
+        if (*ratio - 1.0).abs() > 0.05 {
+            if ctx.dry_run {
+                ctx.report.details.push(format!(
+                    "  hyprctl dispatch focuswindow address:{anchor}"
+                ));
+                ctx.report.details.push(format!(
+                    "  hyprctl dispatch layoutmsg splitratio {ratio:.2} exact"
+                ));
+            } else {
+                let _ = ctx
+                    .hyprctl
+                    .dispatch(&format!("focuswindow address:{anchor}"));
+                let _ = ctx
+                    .hyprctl
+                    .dispatch(&format!("layoutmsg splitratio {ratio:.2} exact"));
+            }
+        }
+    }
+
+    expand_bsp_node(first, first_anchor, ctx);
+    expand_bsp_node(second, second_anchor, ctx);
+}
+
+/// Restore a single client (handling dry-run, duplicate detection, binary
+/// validation, and optional dwindle preselect), returning its live window
+/// address when available.
+fn restore_one_client(
+    client: &SessionClient,
+    preselect: Option<(&str, SplitAxis)>,
+    ctx: &mut RestoreCtx<'_>,
+) -> Option<String> {
+    if ctx.dry_run {
+        *ctx.dry_run_counter += 1;
+        let fake_addr = format!("0xNEW{}", *ctx.dry_run_counter);
+        let cmds = build_dispatch_commands(client);
+        ctx.report.details.push(format!(
+            "[dry-run] ws={} {} → {}",
+            client.workspace, client.class, client.launch.command
+        ));
+        if let Some((anchor, axis)) = preselect {
+            ctx.report.details.push(format!(
+                "  hyprctl dispatch focuswindow address:{anchor}"
+            ));
+            ctx.report.details.push(format!(
+                "  hyprctl dispatch layoutmsg preselect {}",
+                axis.preselect_dir()
+            ));
+        }
+        for cmd in &cmds {
+            ctx.report.details.push(format!("  hyprctl dispatch {cmd}"));
+        }
+        ctx.report.restored += 1;
+        return Some(fake_addr);
+    }
+
+    // Duplicate detection: skip if an instance already exists on this workspace,
+    // returning its address so remaining tiled splits can still anchor on it.
+    let key = (client.class.clone(), client.workspace);
+    if let Some(addrs) = ctx.existing_windows.get_mut(&key) {
+        if let Some(existing_addr) = addrs.pop() {
+            let msg = format!("SKIP: {} already on ws={}", client.class, client.workspace);
+            ctx.report.details.push(msg);
+            ctx.report.skipped += 1;
+            return Some(existing_addr);
+        }
+    }
+
+    // Validate the binary is available before changing focus or attempting to spawn.
+    if which::which(&client.launch.command).is_err() {
+        let msg = format!(
+            "SKIP: binary '{}' not found for {}",
+            client.launch.command, client.class
+        );
+        ctx.report.details.push(msg);
+        ctx.report.skipped += 1;
+        return None;
+    }
+
+    match restore_single_client(client, preselect, ctx.hyprctl, ctx.config, ctx.verbose) {
+        Ok((addr, msg)) => {
+            if ctx.verbose {
+                ctx.report.details.push(msg);
+            }
+            ctx.report.restored += 1;
+            Some(addr)
+        }
+        Err(e) => {
+            let msg = format!("FAIL: {} — {e}", client.class);
+            ctx.report.details.push(msg);
+            ctx.report.failed += 1;
+            None
+        }
+    }
+}
+
 // ── Per-client restore logic ────────────────────────────────────────────────
 
 fn restore_single_client(
     client: &SessionClient,
+    preselect: Option<(&str, SplitAxis)>,
     hyprctl: &dyn HyprctlClient,
     config: &Config,
     _verbose: bool,
-) -> Result<String, RestoreError> {
+) -> Result<(String, String), RestoreError> {
     // 1. Snapshot existing window addresses before launching.
     let before: HashSet<String> = hyprctl
         .get_clients()?
         .into_iter()
         .map(|c| c.address)
         .collect();
+
+    // 1b. If tiling relative to an anchor window, focus it and preselect the
+    //     split direction before spawning so Hyprland places the new window
+    //     in the desired slot. (Best-effort so non-dwindle layouts still work.)
+    if let Some((anchor, axis)) = preselect {
+        let _ = hyprctl.dispatch(&format!("focuswindow address:{anchor}"));
+        let _ = hyprctl.dispatch(&format!("layoutmsg preselect {}", axis.preselect_dir()));
+    }
 
     // 2. Build and spawn the launch command.
     let launch_cmd = build_launch_command(client);
@@ -276,7 +595,7 @@ fn restore_single_client(
     let poll_interval = Duration::from_millis(100);
     let start = Instant::now();
 
-    let new_addr = loop {
+    let (new_addr, spawned_ws) = loop {
         if start.elapsed() > timeout {
             return Err(RestoreError::Hyprctl(HyprctlError::CommandFailed(format!(
                 "timeout waiting for '{}' window to appear",
@@ -290,30 +609,38 @@ fn restore_single_client(
             .into_iter()
             .find(|c| !before.contains(&c.address) && c.class == client.class)
         {
-            break w.address;
+            break (w.address, w.workspace.id);
         }
     };
 
-    // 4. Move to target workspace (silently, without switching).
-    hyprctl.dispatch(&format!(
-        "movetoworkspacesilent {},address:{}",
-        client.workspace, new_addr
-    ))?;
+    // 4. Move to target workspace if it didn't already open there.
+    //    When moving into a preselected slot, re-apply focus + preselect first.
+    if spawned_ws != client.workspace {
+        if let Some((anchor, axis)) = preselect {
+            let _ = hyprctl.dispatch(&format!("focuswindow address:{anchor}"));
+            let _ = hyprctl.dispatch(&format!("layoutmsg preselect {}", axis.preselect_dir()));
+        }
+        hyprctl.dispatch(&format!(
+            "movetoworkspacesilent {},address:{}",
+            client.workspace, new_addr
+        ))?;
+    }
 
-    // 5. Resize then position (order matters: resize first, then move).
-    hyprctl.dispatch(&format!(
-        "resizewindowpixel exact {} {},address:{}",
-        client.size[0], client.size[1], new_addr
-    ))?;
-    hyprctl.dispatch(&format!(
-        "movewindowpixel exact {} {},address:{}",
-        client.at[0], client.at[1], new_addr
-    ))?;
-
-    // 6. Apply floating / fullscreen state.
+    // 5. Apply floating state, then resize and position (pixel geometry only
+    //    applies to floating windows; tiled windows are arranged by the layout).
     if client.floating {
         hyprctl.dispatch(&format!("togglefloating address:{}", new_addr))?;
+        hyprctl.dispatch(&format!(
+            "resizewindowpixel exact {} {},address:{}",
+            client.size[0], client.size[1], new_addr
+        ))?;
+        hyprctl.dispatch(&format!(
+            "movewindowpixel exact {} {},address:{}",
+            client.at[0], client.at[1], new_addr
+        ))?;
     }
+
+    // 6. Apply fullscreen state.
     if client.fullscreen > 0 {
         hyprctl.dispatch(&format!("fullscreen {}", client.fullscreen))?;
     }
@@ -321,9 +648,12 @@ fn restore_single_client(
     // 7. Throttle subsequent launches to give the compositor time to settle.
     thread::sleep(Duration::from_millis(config.general.restore_delay_ms));
 
-    Ok(format!(
-        "OK: {} → ws={} at {:?}",
-        client.class, client.workspace, client.at
+    Ok((
+        new_addr,
+        format!(
+            "OK: {} → ws={} at {:?}",
+            client.class, client.workspace, client.at
+        ),
     ))
 }
 
@@ -361,18 +691,18 @@ pub fn build_dispatch_commands(client: &SessionClient) -> Vec<String> {
     let mut cmds = vec![
         format!("exec {}", launch.join(" ")),
         format!("movetoworkspacesilent {},{}", client.workspace, addr),
-        format!(
-            "resizewindowpixel exact {} {},{}",
-            client.size[0], client.size[1], addr
-        ),
-        format!(
-            "movewindowpixel exact {} {},{}",
-            client.at[0], client.at[1], addr
-        ),
     ];
 
     if client.floating {
         cmds.push(format!("togglefloating {addr}"));
+        cmds.push(format!(
+            "resizewindowpixel exact {} {},{}",
+            client.size[0], client.size[1], addr
+        ));
+        cmds.push(format!(
+            "movewindowpixel exact {} {},{}",
+            client.at[0], client.at[1], addr
+        ));
     }
     if client.fullscreen > 0 {
         cmds.push(format!("fullscreen {}", client.fullscreen));
@@ -428,6 +758,7 @@ mod tests {
             name: "test".to_string(),
             created_at: Utc::now(),
             hyprland_version: "0.54.0".to_string(),
+            workspace: None,
             monitors: vec![],
             clients,
             brave_profiles: vec![],
@@ -647,11 +978,14 @@ mod tests {
             "workspace 3 must appear in dispatch; got: {}",
             cmds[ws_idx]
         );
-        // Floating togglefloating must be present.
-        let float_cmd = cmds.iter().find(|c| c.starts_with("togglefloating"));
+        // Floating togglefloating must precede resize/move.
+        let float_idx = cmds
+            .iter()
+            .position(|c| c.starts_with("togglefloating"))
+            .expect("floating client should have togglefloating dispatch");
         assert!(
-            float_cmd.is_some(),
-            "floating client should have togglefloating dispatch"
+            ws_idx < float_idx && float_idx < resize_idx,
+            "togglefloating must occur after workspace move and before resize"
         );
 
         // fullscreen=0 means no fullscreen dispatch.
@@ -659,6 +993,26 @@ mod tests {
             !cmds.iter().any(|c| c.starts_with("fullscreen")),
             "non-fullscreen client should not have fullscreen dispatch"
         );
+    }
+
+    #[test]
+    fn test_build_dispatch_commands_tiled_skips_pixel_geometry() {
+        let client = make_client(
+            "kitty",
+            21,
+            [5541, 576],
+            [1668, 1408],
+            false, // tiled
+            0,
+            "kitty",
+            vec![],
+            None,
+        );
+
+        let cmds = build_dispatch_commands(&client);
+        assert_eq!(cmds.len(), 2);
+        assert!(cmds[0].starts_with("exec "));
+        assert!(cmds[1].starts_with("movetoworkspacesilent 21,"));
     }
 
     // ── Test: skips client when binary is missing ────────────────────────────
@@ -680,11 +1034,19 @@ mod tests {
         let config = Config::default();
         let mock = MockHyprctl::new(vec![]);
 
-        let report = restore_session(&session, &mock, &config, false, true).unwrap();
+        let report = restore_session(&session, &mock, &config, false, false).unwrap();
 
         assert_eq!(report.skipped, 1, "missing binary should be skipped");
         assert_eq!(report.restored, 0);
         assert_eq!(report.failed, 0);
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|d| d.contains("SKIP: binary 'nonexistent_app_xyz_abc_123' not found")),
+            "missing binary skip reason should be reported even without verbose; got: {:?}",
+            report.details
+        );
         // No dispatches should have been sent.
         assert!(mock.dispatches().is_empty());
     }
@@ -903,6 +1265,7 @@ mod tests {
             name: "test".to_string(),
             created_at: Utc::now(),
             hyprland_version: "0.54.1".to_string(),
+            workspace: None,
             monitors: vec![],
             clients: vec![
                 make_client(
@@ -1023,6 +1386,7 @@ mod tests {
             name: "test".to_string(),
             created_at: Utc::now(),
             hyprland_version: "0.54.1".to_string(),
+            workspace: None,
             monitors: vec![],
             clients: vec![],
             brave_profiles: vec![BraveProfile {
@@ -1073,6 +1437,7 @@ mod tests {
             name: "test".to_string(),
             created_at: Utc::now(),
             hyprland_version: "0.54.1".to_string(),
+            workspace: None,
             monitors: vec![],
             clients: vec![make_client(
                 "brave-browser",
@@ -1098,5 +1463,227 @@ mod tests {
             .details
             .iter()
             .any(|d| d.contains("[dry-run]") && d.contains("brave")));
+    }
+
+    // ── Test: single-workspace session restores only that workspace's Brave profiles ──
+
+    #[test]
+    fn test_restore_single_workspace_filters_brave_profiles() {
+        let session = Session {
+            name: "ws6".to_string(),
+            created_at: Utc::now(),
+            hyprland_version: "0.54.1".to_string(),
+            workspace: Some(6),
+            monitors: vec![],
+            clients: vec![
+                make_client(
+                    "brave-browser",
+                    6,
+                    [0, 0],
+                    [800, 600],
+                    false,
+                    0,
+                    "brave",
+                    vec![],
+                    None,
+                ),
+                make_client(
+                    "kitty",
+                    6,
+                    [800, 0],
+                    [800, 600],
+                    false,
+                    0,
+                    "kitty",
+                    vec![],
+                    None,
+                ),
+            ],
+            brave_profiles: vec![
+                BraveProfile {
+                    directory: "Default".to_string(),
+                    name: "Credifit".to_string(),
+                },
+                BraveProfile {
+                    directory: "Profile 1".to_string(),
+                    name: "LinkPJ".to_string(),
+                },
+            ],
+        };
+
+        let mut apps = HashMap::new();
+        apps.insert(
+            "brave-browser".to_string(),
+            AppConfig {
+                binary: Some("brave".to_string()),
+                capture_cwd: None,
+                capture_last_command: None,
+                hint_template: None,
+                profile_workspaces: Some(HashMap::from([
+                    ("Default".to_string(), 1),
+                    ("Profile 1".to_string(), 6),
+                ])),
+                default_workspace: Some(1),
+            },
+        );
+
+        let config = Config {
+            general: GeneralConfig::default(),
+            filters: FilterConfig::default(),
+            apps,
+        };
+
+        let mock = MockHyprctl::new(vec![]);
+        let report = restore_session(&session, &mock, &config, true, true).unwrap();
+
+        assert_eq!(report.restored, 2, "should restore Profile 1 + kitty");
+        assert!(report.details.iter().any(|d| d.contains("LinkPJ")));
+        assert!(!report.details.iter().any(|d| d.contains("Credifit")));
+        assert!(report.details.iter().any(|d| d.contains("kitty")));
+    }
+
+    // ── BSP tiled layout reconstruction tests ───────────────────────────
+
+    #[test]
+    fn test_bsp_tree_quad_grid() {
+        // Real 2x2 quad geometry from Hyprland (DP-3 3440x1440 with gaps).
+        let tl = make_client("sublime_text", 22, [3856, 576], [1669, 696], false, 0, "subl", vec![], None);
+        let tr = make_client("google-chrome", 22, [5541, 576], [1668, 696], false, 0, "chrome", vec![], None);
+        let bl = make_client("org.gnome.Console", 22, [3856, 1288], [1669, 696], false, 0, "kgx", vec![], None);
+        let br = make_client("org.gnome.Console", 22, [5541, 1288], [1668, 696], false, 0, "kgx", vec![], None);
+
+        let refs = vec![&tl, &tr, &bl, &br];
+        let tree = build_bsp_tree(&refs).expect("should build tree");
+
+        // A symmetric 2x2 quad can be decomposed either as Vertical(Horiz, Horiz)
+        // or Horizontal(Vert, Vert) — both produce the exact same 2x2 grid.
+        match tree {
+            BspNode::Split {
+                axis: SplitAxis::Vertical,
+                ratio,
+                first,
+                second,
+            } => {
+                assert!((ratio - 1.0).abs() < 0.05, "expected ~1.0 ratio, got {ratio}");
+                match (*first, *second) {
+                    (
+                        BspNode::Split {
+                            axis: SplitAxis::Horizontal,
+                            first: f1,
+                            second: f2,
+                            ..
+                        },
+                        BspNode::Split {
+                            axis: SplitAxis::Horizontal,
+                            first: s1,
+                            second: s2,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(first_leaf(&f1).class, "sublime_text");
+                        assert_eq!(first_leaf(&f2).at, [3856, 1288]);
+                        assert_eq!(first_leaf(&s1).class, "google-chrome");
+                        assert_eq!(first_leaf(&s2).at, [5541, 1288]);
+                    }
+                    other => panic!("expected two horizontal sub-splits; got {other:?}"),
+                }
+            }
+            BspNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio,
+                first,
+                second,
+            } => {
+                assert!((ratio - 1.0).abs() < 0.05, "expected ~1.0 ratio, got {ratio}");
+                match (*first, *second) {
+                    (
+                        BspNode::Split {
+                            axis: SplitAxis::Vertical,
+                            first: f1,
+                            second: f2,
+                            ..
+                        },
+                        BspNode::Split {
+                            axis: SplitAxis::Vertical,
+                            first: s1,
+                            second: s2,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(first_leaf(&f1).class, "sublime_text");
+                        assert_eq!(first_leaf(&f2).class, "google-chrome");
+                        assert_eq!(first_leaf(&s1).at, [3856, 1288]);
+                        assert_eq!(first_leaf(&s2).at, [5541, 1288]);
+                    }
+                    other => panic!("expected two vertical sub-splits; got {other:?}"),
+                }
+            }
+            other => panic!("expected split root; got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_bsp_tree_asymmetric_left_plus_stacked_right() {
+        // Left 70% full height, Right 30% split top/bottom.
+        let left = make_client("editor", 1, [0, 0], [1400, 1000], false, 0, "editor", vec![], None);
+        let rt = make_client("term1", 1, [1410, 0], [590, 495], false, 0, "kitty", vec![], None);
+        let rb = make_client("term2", 1, [1410, 505], [590, 495], false, 0, "kitty", vec![], None);
+
+        let refs = vec![&left, &rt, &rb];
+        let tree = build_bsp_tree(&refs).expect("should build tree");
+
+        match tree {
+            BspNode::Split {
+                axis: SplitAxis::Vertical,
+                ratio,
+                first,
+                second,
+            } => {
+                assert!(
+                    (ratio - 1.4).abs() < 0.05,
+                    "expected ~1.40 ratio for 70/30 split, got {ratio}"
+                );
+                assert!(matches!(*first, BspNode::Leaf(c) if c.class == "editor"));
+                assert!(matches!(
+                    *second,
+                    BspNode::Split {
+                        axis: SplitAxis::Horizontal,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected vertical split; got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_restore_quad_dry_run_emits_preselects() {
+        let session = make_session(vec![
+            make_client("sublime_text", 22, [3856, 576], [1669, 696], false, 0, "subl", vec![], None),
+            make_client("google-chrome", 22, [5541, 576], [1668, 696], false, 0, "chrome", vec![], None),
+            make_client("org.gnome.Console", 22, [3856, 1288], [1669, 696], false, 0, "kgx", vec![], None),
+            make_client("org.gnome.Console", 22, [5541, 1288], [1668, 696], false, 0, "kgx", vec![], None),
+        ]);
+
+        let mock = MockHyprctl::new(vec![]);
+        let report = restore_session(&session, &mock, &Config::default(), true, true).unwrap();
+
+        assert_eq!(report.restored, 4);
+        let preselect_r_count = report
+            .details
+            .iter()
+            .filter(|d| d.contains("layoutmsg preselect r"))
+            .count();
+        let preselect_d_count = report
+            .details
+            .iter()
+            .filter(|d| d.contains("layoutmsg preselect d"))
+            .count();
+        assert!(
+            (preselect_r_count == 1 && preselect_d_count == 2)
+                || (preselect_r_count == 2 && preselect_d_count == 1),
+            "quad dry-run must emit 1x+2x orthogonal preselects; got r={preselect_r_count}, d={preselect_d_count}, details: {:?}",
+            report.details
+        );
     }
 }

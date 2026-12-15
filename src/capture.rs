@@ -4,6 +4,7 @@ use crate::process::{ProcessError, ProcessInfoProvider};
 use crate::session::{LaunchInfo, Monitor, Session, SessionClient};
 use chrono::Utc;
 use std::collections::HashMap;
+use std::path::Path;
 
 // ── Error ──────────────────────────────────────────────────────────────────
 
@@ -20,12 +21,14 @@ pub enum CaptureError {
 /// Capture the current Hyprland session state into a [`Session`].
 ///
 /// All windows whose class appears in `config.filters.ignore_classes` are
-/// excluded from the returned session.
+/// excluded from the returned session. When `workspace` is `Some(id)`, only
+/// windows on that workspace ID are captured.
 pub fn capture_session(
     name: &str,
     hyprctl: &dyn HyprctlClient,
     process_info: &dyn ProcessInfoProvider,
     config: &Config,
+    workspace: Option<i32>,
 ) -> Result<Session, CaptureError> {
     let raw_clients = hyprctl.get_clients()?;
     let raw_monitors = hyprctl.get_monitors()?;
@@ -54,6 +57,7 @@ pub fn capture_session(
     let clients: Vec<SessionClient> = raw_clients
         .iter()
         .filter(|c| !config.filters.ignore_classes.contains(&c.class))
+        .filter(|c| workspace.is_none_or(|ws| c.workspace.id == ws))
         .map(|c| build_session_client(c, &monitor_map, process_info, config))
         .collect();
 
@@ -62,11 +66,15 @@ pub fn capture_session(
             eprintln!("Warning: could not read Brave profiles: {e}");
             vec![]
         });
-        let profile_ws = config
-            .apps
-            .get("brave-browser")
-            .and_then(|c| c.profile_workspaces.as_ref());
-        crate::brave::filter_profiles_by_config(all_profiles, profile_ws)
+        let brave_config = config.apps.get("brave-browser");
+        let profile_ws = brave_config.and_then(|c| c.profile_workspaces.as_ref());
+        let filtered = crate::brave::filter_profiles_by_config(all_profiles, profile_ws);
+        if let Some(ws) = workspace {
+            let default_ws = brave_config.and_then(|c| c.default_workspace);
+            crate::brave::filter_profiles_by_workspace(filtered, profile_ws, default_ws, ws)
+        } else {
+            filtered
+        }
     } else {
         vec![]
     };
@@ -75,6 +83,7 @@ pub fn capture_session(
         name: name.to_string(),
         created_at: Utc::now(),
         hyprland_version: version,
+        workspace,
         monitors,
         clients,
         brave_profiles,
@@ -131,14 +140,40 @@ fn build_session_client(
     }
 }
 
+fn simplify_exe_path(exe: &Path) -> String {
+    if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+        if which::which(name).ok().as_deref() == Some(exe) {
+            return name.to_string();
+        }
+    }
+    exe.to_string_lossy().to_string()
+}
+
+fn resolve_binary(
+    client: &crate::hyprctl::HyprClient,
+    app_config: Option<&AppConfig>,
+    process_info: &dyn ProcessInfoProvider,
+) -> String {
+    if let Some(binary) = app_config.and_then(|a| a.binary.clone()) {
+        return binary;
+    }
+    if which::which(&client.class).is_ok() {
+        return client.class.clone();
+    }
+    if let Ok(exe) = process_info.get_exe(client.pid) {
+        if !exe.as_os_str().is_empty() {
+            return simplify_exe_path(&exe);
+        }
+    }
+    client.class.clone()
+}
+
 fn build_launch_info(
     client: &crate::hyprctl::HyprClient,
     app_config: Option<&AppConfig>,
     process_info: &dyn ProcessInfoProvider,
 ) -> LaunchInfo {
-    let binary = app_config
-        .and_then(|a| a.binary.clone())
-        .unwrap_or_else(|| client.class.clone());
+    let binary = resolve_binary(client, app_config, process_info);
 
     let capture_cwd = app_config.and_then(|a| a.capture_cwd).unwrap_or(false);
     let capture_cmd = app_config
@@ -253,6 +288,7 @@ mod tests {
     struct MockProcess {
         cwds: HashMap<u32, PathBuf>,
         children: HashMap<u32, Vec<ChildProcess>>,
+        exes: HashMap<u32, PathBuf>,
     }
 
     impl ProcessInfoProvider for MockProcess {
@@ -265,18 +301,28 @@ mod tests {
         fn get_children(&self, pid: u32) -> Result<Vec<ChildProcess>, ProcessError> {
             Ok(self.children.get(&pid).cloned().unwrap_or_default())
         }
+        fn get_exe(&self, pid: u32) -> Result<PathBuf, ProcessError> {
+            self.exes
+                .get(&pid)
+                .cloned()
+                .ok_or(ProcessError::NotFound(pid))
+        }
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────
 
     fn make_hypr_client(class: &str, pid: u32) -> RawClient {
+        make_hypr_client_on_ws(class, pid, 1)
+    }
+
+    fn make_hypr_client_on_ws(class: &str, pid: u32, ws: i32) -> RawClient {
         RawClient {
-            address: "0xdeadbeef".to_string(),
+            address: format!("0xdead{pid:04x}"),
             class: class.to_string(),
             title: format!("{class} window"),
             workspace: RawWorkspace {
-                id: 1,
-                name: "1".to_string(),
+                id: ws,
+                name: ws.to_string(),
             },
             monitor: 0,
             at: [0, 0],
@@ -306,6 +352,7 @@ mod tests {
         MockProcess {
             cwds: HashMap::new(),
             children: HashMap::new(),
+            exes: HashMap::new(),
         }
     }
 
@@ -330,8 +377,8 @@ mod tests {
             apps: HashMap::new(),
         };
 
-        let session =
-            capture_session("test", &hyprctl, &empty_process(), &config).expect("capture failed");
+        let session = capture_session("test", &hyprctl, &empty_process(), &config, None)
+            .expect("capture failed");
 
         assert_eq!(session.clients.len(), 2, "waybar must be excluded");
         let classes: Vec<&str> = session.clients.iter().map(|c| c.class.as_str()).collect();
@@ -389,9 +436,11 @@ mod tests {
         let process = MockProcess {
             cwds: HashMap::new(),
             children,
+            exes: HashMap::new(),
         };
 
-        let session = capture_session("test", &hyprctl, &process, &config).expect("capture failed");
+        let session =
+            capture_session("test", &hyprctl, &process, &config, None).expect("capture failed");
 
         assert_eq!(session.clients.len(), 1);
         let launch = &session.clients[0].launch;
@@ -439,8 +488,8 @@ mod tests {
             apps: app_configs,
         };
 
-        let session =
-            capture_session("test", &hyprctl, &empty_process(), &config).expect("capture failed");
+        let session = capture_session("test", &hyprctl, &empty_process(), &config, None)
+            .expect("capture failed");
 
         assert_eq!(session.clients.len(), 1);
         let launch = &session.clients[0].launch;
@@ -469,8 +518,8 @@ mod tests {
             apps: HashMap::new(),
         };
 
-        let session =
-            capture_session("test", &hyprctl, &empty_process(), &config).expect("capture failed");
+        let session = capture_session("test", &hyprctl, &empty_process(), &config, None)
+            .expect("capture failed");
 
         assert_eq!(session.clients[0].monitor, "DP-2");
     }
@@ -485,8 +534,8 @@ mod tests {
         };
         let config = Config::default();
 
-        let session =
-            capture_session("test", &hyprctl, &empty_process(), &config).expect("capture failed");
+        let session = capture_session("test", &hyprctl, &empty_process(), &config, None)
+            .expect("capture failed");
 
         assert_eq!(session.hyprland_version, "0.54.1");
     }
@@ -548,9 +597,11 @@ mod tests {
         let process = MockProcess {
             cwds: HashMap::new(),
             children,
+            exes: HashMap::new(),
         };
 
-        let session = capture_session("test", &hyprctl, &process, &config).expect("capture failed");
+        let session =
+            capture_session("test", &hyprctl, &process, &config, None).expect("capture failed");
 
         assert_eq!(session.clients.len(), 1);
         assert!(
@@ -584,8 +635,8 @@ mod tests {
             apps: HashMap::new(),
         };
 
-        let session =
-            capture_session("test", &hyprctl, &empty_process(), &config).expect("capture failed");
+        let session = capture_session("test", &hyprctl, &empty_process(), &config, None)
+            .expect("capture failed");
 
         assert_eq!(
             session.clients[0].monitor, "DP-5",
@@ -609,10 +660,180 @@ mod tests {
             apps: HashMap::new(),
         };
 
-        let session = capture_session("test", &hyprctl, &empty_process(), &config).unwrap();
+        let session = capture_session("test", &hyprctl, &empty_process(), &config, None).unwrap();
         // brave_profiles is populated from Local State if Brave is installed;
         // in test env it may be empty or populated — just verify it doesn't error.
         // The field exists and is accessible.
         let _ = &session.brave_profiles;
+    }
+
+    // ── Workspace filtering tests ────────────────────────────────────────
+
+    #[test]
+    fn test_capture_filters_by_workspace() {
+        let hyprctl = MockHyprctl {
+            clients: vec![
+                make_hypr_client_on_ws("kitty", 8001, 1),
+                make_hypr_client_on_ws("obsidian", 8002, 2),
+                make_hypr_client_on_ws("kitty", 8003, 2),
+                make_hypr_client_on_ws("firefox", 8004, 3),
+            ],
+            monitors: vec![make_monitor("DP-1")],
+        };
+
+        let config = Config {
+            general: GeneralConfig::default(),
+            filters: FilterConfig {
+                ignore_classes: vec![],
+            },
+            apps: HashMap::new(),
+        };
+
+        let session = capture_session("ws2", &hyprctl, &empty_process(), &config, Some(2))
+            .expect("capture failed");
+
+        assert_eq!(session.workspace, Some(2));
+        assert_eq!(session.clients.len(), 2);
+        assert!(session.clients.iter().all(|c| c.workspace == 2));
+        let classes: Vec<&str> = session.clients.iter().map(|c| c.class.as_str()).collect();
+        assert!(classes.contains(&"obsidian"));
+        assert!(classes.contains(&"kitty"));
+    }
+
+    #[test]
+    fn test_capture_workspace_combines_with_ignore_classes() {
+        let hyprctl = MockHyprctl {
+            clients: vec![
+                make_hypr_client_on_ws("waybar", 8101, 2),
+                make_hypr_client_on_ws("kitty", 8102, 2),
+                make_hypr_client_on_ws("firefox", 8103, 1),
+            ],
+            monitors: vec![make_monitor("DP-1")],
+        };
+
+        let config = Config {
+            general: GeneralConfig::default(),
+            filters: FilterConfig {
+                ignore_classes: vec!["waybar".to_string()],
+            },
+            apps: HashMap::new(),
+        };
+
+        let session = capture_session("ws2", &hyprctl, &empty_process(), &config, Some(2))
+            .expect("capture failed");
+
+        assert_eq!(session.workspace, Some(2));
+        assert_eq!(session.clients.len(), 1);
+        assert_eq!(session.clients[0].class, "kitty");
+    }
+
+    #[test]
+    fn test_capture_empty_workspace() {
+        let hyprctl = MockHyprctl {
+            clients: vec![make_hypr_client_on_ws("kitty", 8201, 1)],
+            monitors: vec![make_monitor("DP-1")],
+        };
+        let config = Config::default();
+
+        let session = capture_session("ws9", &hyprctl, &empty_process(), &config, Some(9))
+            .expect("capture failed");
+
+        assert_eq!(session.workspace, Some(9));
+        assert!(session.clients.is_empty());
+        assert!(session.brave_profiles.is_empty());
+    }
+
+    #[test]
+    fn test_capture_all_workspaces_sets_workspace_none() {
+        let hyprctl = MockHyprctl {
+            clients: vec![
+                make_hypr_client_on_ws("kitty", 8301, 1),
+                make_hypr_client_on_ws("obsidian", 8302, 2),
+            ],
+            monitors: vec![make_monitor("DP-1")],
+        };
+        let config = Config::default();
+
+        let session = capture_session("all", &hyprctl, &empty_process(), &config, None)
+            .expect("capture failed");
+
+        assert_eq!(session.workspace, None);
+        assert_eq!(session.clients.len(), 2);
+    }
+
+    // ── Executable auto-detection tests ──────────────────────────────────
+
+    #[test]
+    fn test_capture_auto_detects_exe_when_class_not_in_path() {
+        const CHROME_PID: u32 = 9001;
+        let hyprctl = MockHyprctl {
+            clients: vec![make_hypr_client("nonexistent-window-class-xyz", CHROME_PID)],
+            monitors: vec![make_monitor("DP-1")],
+        };
+
+        let mut exes = HashMap::new();
+        exes.insert(CHROME_PID, PathBuf::from("/opt/google/chrome/chrome"));
+        let process = MockProcess {
+            cwds: HashMap::new(),
+            children: HashMap::new(),
+            exes,
+        };
+
+        let session =
+            capture_session("test", &hyprctl, &process, &Config::default(), None).unwrap();
+
+        assert_eq!(
+            session.clients[0].launch.command,
+            "/opt/google/chrome/chrome"
+        );
+    }
+
+    #[test]
+    fn test_capture_config_binary_override_beats_exe_detection() {
+        const CHROME_PID: u32 = 9002;
+        let hyprctl = MockHyprctl {
+            clients: vec![make_hypr_client("nonexistent-window-class-xyz", CHROME_PID)],
+            monitors: vec![make_monitor("DP-1")],
+        };
+
+        let mut exes = HashMap::new();
+        exes.insert(CHROME_PID, PathBuf::from("/opt/google/chrome/chrome"));
+        let process = MockProcess {
+            cwds: HashMap::new(),
+            children: HashMap::new(),
+            exes,
+        };
+
+        let mut apps = HashMap::new();
+        apps.insert(
+            "nonexistent-window-class-xyz".to_string(),
+            AppConfig {
+                binary: Some("google-chrome-stable".to_string()),
+                capture_cwd: None,
+                capture_last_command: None,
+                hint_template: None,
+                profile_workspaces: None,
+                default_workspace: None,
+            },
+        );
+        let config = Config {
+            general: GeneralConfig::default(),
+            filters: FilterConfig::default(),
+            apps,
+        };
+
+        let session = capture_session("test", &hyprctl, &process, &config, None).unwrap();
+
+        assert_eq!(session.clients[0].launch.command, "google-chrome-stable");
+    }
+
+    #[test]
+    fn test_capture_simplifies_exe_path_in_path() {
+        let sh_path = which::which("sh").expect("sh must exist in PATH");
+        assert_eq!(simplify_exe_path(&sh_path), "sh");
+        assert_eq!(
+            simplify_exe_path(Path::new("/opt/custom/nonexistent-bin-xyz")),
+            "/opt/custom/nonexistent-bin-xyz"
+        );
     }
 }

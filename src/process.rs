@@ -18,6 +18,9 @@ pub struct ChildProcess {
 pub trait ProcessInfoProvider {
     fn get_cwd(&self, pid: u32) -> Result<PathBuf, ProcessError>;
     fn get_children(&self, pid: u32) -> Result<Vec<ChildProcess>, ProcessError>;
+    fn get_exe(&self, pid: u32) -> Result<PathBuf, ProcessError> {
+        Err(ProcessError::NotFound(pid))
+    }
 }
 
 pub struct RealProcessInfo;
@@ -25,6 +28,12 @@ pub struct RealProcessInfo;
 impl ProcessInfoProvider for RealProcessInfo {
     fn get_cwd(&self, pid: u32) -> Result<PathBuf, ProcessError> {
         std::fs::read_link(format!("/proc/{pid}/cwd")).map_err(|_| ProcessError::NotFound(pid))
+    }
+
+    fn get_exe(&self, pid: u32) -> Result<PathBuf, ProcessError> {
+        let path = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .map_err(|_| ProcessError::NotFound(pid))?;
+        Ok(clean_exe_path(path))
     }
 
     fn get_children(&self, pid: u32) -> Result<Vec<ChildProcess>, ProcessError> {
@@ -49,6 +58,15 @@ impl ProcessInfoProvider for RealProcessInfo {
             }
         }
         Ok(children)
+    }
+}
+
+fn clean_exe_path(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_suffix(" (deleted)") {
+        PathBuf::from(stripped)
+    } else {
+        path
     }
 }
 
@@ -153,5 +171,26 @@ mod tests {
         // get_children returns Ok(empty) for unknown PIDs (not an error)
         let result = mock.get_children(99999).expect("should return empty vec");
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_clean_exe_path_strips_deleted_suffix() {
+        assert_eq!(
+            clean_exe_path(PathBuf::from("/opt/google/chrome/chrome (deleted)")),
+            PathBuf::from("/opt/google/chrome/chrome")
+        );
+        assert_eq!(
+            clean_exe_path(PathBuf::from("/usr/bin/kgx")),
+            PathBuf::from("/usr/bin/kgx")
+        );
+    }
+
+    #[test]
+    fn test_real_process_info_get_exe_for_current_process() {
+        let info = RealProcessInfo;
+        let exe = info
+            .get_exe(std::process::id())
+            .expect("current process exe should be readable");
+        assert!(!exe.as_os_str().is_empty());
     }
 }

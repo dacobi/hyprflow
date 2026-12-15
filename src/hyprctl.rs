@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ── Hyprland data types ────────────────────────────────────────────────────
 // These mirror the JSON shapes returned by `hyprctl -j`.
@@ -66,13 +67,161 @@ pub trait HyprctlClient {
 /// Calls the real `hyprctl` binary via `std::process::Command`.
 pub struct RealHyprctl;
 
+static USE_LUA_DISPATCH: AtomicBool = AtomicBool::new(false);
+
+fn format_cmd_error(cmd: &str, output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let detail = match (stderr.is_empty(), stdout.is_empty()) {
+        (false, false) => format!("{stderr} | {stdout}"),
+        (false, true) => stderr,
+        (true, false) => stdout,
+        (true, true) => format!("exit status {}", output.status),
+    };
+    format!("'{cmd}': {detail}")
+}
+
+fn is_lua_dispatch_error(output: &std::process::Output) -> bool {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout.contains("hl.dispatch")
+        || stderr.contains("hl.dispatch")
+        || stdout.contains("dispatch in lua")
+        || stderr.contains("dispatch in lua")
+}
+
+fn lua_quote(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn format_lua_workspace(ws: &str) -> String {
+    if ws.parse::<i32>().is_ok() {
+        ws.to_string()
+    } else {
+        lua_quote(ws)
+    }
+}
+
+/// Translate legacy Hyprlang dispatcher strings (used by Hyprland <= 0.54) into
+/// Hyprland 0.55+ Lua dispatcher expressions (`hl.dsp.*`).
+pub fn legacy_to_lua_dispatch(args: &str) -> Option<String> {
+    let (dispatcher, rest) = args.split_once(char::is_whitespace)?;
+    let rest = rest.trim();
+
+    match dispatcher {
+        "movetoworkspacesilent" => {
+            if let Some((ws, window)) = rest.split_once(',') {
+                Some(format!(
+                    "hl.dsp.window.move({{ workspace = {}, window = {}, follow = false }})",
+                    format_lua_workspace(ws.trim()),
+                    lua_quote(window.trim())
+                ))
+            } else {
+                Some(format!(
+                    "hl.dsp.window.move({{ workspace = {}, follow = false }})",
+                    format_lua_workspace(rest)
+                ))
+            }
+        }
+        "togglefloating" => {
+            if rest.is_empty() {
+                Some("hl.dsp.window.float({ action = \"toggle\" })".to_string())
+            } else {
+                Some(format!(
+                    "hl.dsp.window.float({{ action = \"toggle\", window = {} }})",
+                    lua_quote(rest)
+                ))
+            }
+        }
+        "resizewindowpixel" => {
+            let (geom, window) = rest.split_once(',')?;
+            let tokens: Vec<&str> = geom.split_whitespace().collect();
+            let (relative, x, y) = match tokens.as_slice() {
+                ["exact", x, y] => (false, *x, *y),
+                [x, y] => (true, *x, *y),
+                _ => return None,
+            };
+            Some(format!(
+                "hl.dsp.window.resize({{ x = {x}, y = {y}, relative = {relative}, window = {} }})",
+                lua_quote(window.trim())
+            ))
+        }
+        "movewindowpixel" => {
+            let (geom, window) = rest.split_once(',')?;
+            let tokens: Vec<&str> = geom.split_whitespace().collect();
+            let (relative, x, y) = match tokens.as_slice() {
+                ["exact", x, y] => (false, *x, *y),
+                [x, y] => (true, *x, *y),
+                _ => return None,
+            };
+            Some(format!(
+                "hl.dsp.window.move({{ x = {x}, y = {y}, relative = {relative}, window = {} }})",
+                lua_quote(window.trim())
+            ))
+        }
+        "fullscreen" => {
+            let mode = match rest {
+                "1" => "maximized",
+                _ => "fullscreen",
+            };
+            Some(format!(
+                "hl.dsp.window.fullscreen({{ mode = \"{mode}\", action = \"toggle\" }})"
+            ))
+        }
+        "focuswindow" => {
+            if rest.is_empty() {
+                None
+            } else {
+                Some(format!("hl.dsp.focus({{ window = {} }})", lua_quote(rest)))
+            }
+        }
+        "layoutmsg" => {
+            if rest.is_empty() {
+                None
+            } else {
+                Some(format!("hl.dsp.layout({})", lua_quote(rest)))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn run_lua_dispatch(lua_expr: &str) -> Result<(), HyprctlError> {
+    let output = Command::new("hyprctl")
+        .arg("dispatch")
+        .arg(lua_expr)
+        .output()?;
+    if !output.status.success() {
+        return Err(HyprctlError::CommandFailed(format_cmd_error(
+            &format!("hyprctl dispatch '{lua_expr}'"),
+            &output,
+        )));
+    }
+    Ok(())
+}
+
+fn split_dispatch_args(args: &str) -> Vec<&str> {
+    if let Some((dispatcher, rest)) = args.split_once(char::is_whitespace) {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            vec![dispatcher]
+        } else {
+            vec![dispatcher, rest]
+        }
+    } else {
+        vec![args]
+    }
+}
+
 impl HyprctlClient for RealHyprctl {
     fn get_clients(&self) -> Result<Vec<HyprClient>, HyprctlError> {
         let output = Command::new("hyprctl").args(["clients", "-j"]).output()?;
         if !output.status.success() {
-            return Err(HyprctlError::CommandFailed(
-                String::from_utf8_lossy(&output.stderr).to_string(),
-            ));
+            return Err(HyprctlError::CommandFailed(format_cmd_error(
+                "hyprctl clients -j",
+                &output,
+            )));
         }
         Ok(serde_json::from_slice(&output.stdout)?)
     }
@@ -80,22 +229,37 @@ impl HyprctlClient for RealHyprctl {
     fn get_monitors(&self) -> Result<Vec<HyprMonitor>, HyprctlError> {
         let output = Command::new("hyprctl").args(["monitors", "-j"]).output()?;
         if !output.status.success() {
-            return Err(HyprctlError::CommandFailed(
-                String::from_utf8_lossy(&output.stderr).to_string(),
-            ));
+            return Err(HyprctlError::CommandFailed(format_cmd_error(
+                "hyprctl monitors -j",
+                &output,
+            )));
         }
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
     fn dispatch(&self, args: &str) -> Result<(), HyprctlError> {
+        if USE_LUA_DISPATCH.load(Ordering::Relaxed) {
+            if let Some(lua_expr) = legacy_to_lua_dispatch(args) {
+                return run_lua_dispatch(&lua_expr);
+            }
+        }
+
+        let dispatch_args = split_dispatch_args(args);
         let output = Command::new("hyprctl")
             .arg("dispatch")
-            .args(args.split_whitespace())
+            .args(&dispatch_args)
             .output()?;
         if !output.status.success() {
-            return Err(HyprctlError::CommandFailed(
-                String::from_utf8_lossy(&output.stderr).to_string(),
-            ));
+            if is_lua_dispatch_error(&output) {
+                if let Some(lua_expr) = legacy_to_lua_dispatch(args) {
+                    USE_LUA_DISPATCH.store(true, Ordering::Relaxed);
+                    return run_lua_dispatch(&lua_expr);
+                }
+            }
+            return Err(HyprctlError::CommandFailed(format_cmd_error(
+                &format!("hyprctl dispatch {args}"),
+                &output,
+            )));
         }
         Ok(())
     }
@@ -103,9 +267,10 @@ impl HyprctlClient for RealHyprctl {
     fn get_hyprland_version(&self) -> Result<String, HyprctlError> {
         let output = Command::new("hyprctl").arg("version").output()?;
         if !output.status.success() {
-            return Err(HyprctlError::CommandFailed(
-                String::from_utf8_lossy(&output.stderr).to_string(),
-            ));
+            return Err(HyprctlError::CommandFailed(format_cmd_error(
+                "hyprctl version",
+                &output,
+            )));
         }
         // Output format: "Hyprland 0.54.1 built from ..."
         let text = String::from_utf8_lossy(&output.stdout);
@@ -208,5 +373,70 @@ mod tests {
         for (i, cmd) in commands.iter().enumerate() {
             assert_eq!(&calls[i], cmd);
         }
+    }
+
+    #[test]
+    fn test_split_dispatch_args_keeps_payload_grouped() {
+        assert_eq!(
+            split_dispatch_args("resizewindowpixel exact 1669 1408,address:0x1234"),
+            vec!["resizewindowpixel", "exact 1669 1408,address:0x1234"]
+        );
+        assert_eq!(
+            split_dispatch_args("movetoworkspacesilent 21,address:0x1234"),
+            vec!["movetoworkspacesilent", "21,address:0x1234"]
+        );
+        assert_eq!(split_dispatch_args("togglefloating"), vec!["togglefloating"]);
+    }
+
+    #[test]
+    fn test_legacy_to_lua_dispatch_translations() {
+        assert_eq!(
+            legacy_to_lua_dispatch("movetoworkspacesilent 22,address:0x562bc0787dd0").as_deref(),
+            Some(
+                "hl.dsp.window.move({ workspace = 22, window = \"address:0x562bc0787dd0\", follow = false })"
+            )
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("movetoworkspacesilent special:magic,address:0xabc").as_deref(),
+            Some(
+                "hl.dsp.window.move({ workspace = \"special:magic\", window = \"address:0xabc\", follow = false })"
+            )
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("togglefloating address:0xabc").as_deref(),
+            Some("hl.dsp.window.float({ action = \"toggle\", window = \"address:0xabc\" })")
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("resizewindowpixel exact 800 600,address:0xabc").as_deref(),
+            Some(
+                "hl.dsp.window.resize({ x = 800, y = 600, relative = false, window = \"address:0xabc\" })"
+            )
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("movewindowpixel exact 100 200,address:0xabc").as_deref(),
+            Some(
+                "hl.dsp.window.move({ x = 100, y = 200, relative = false, window = \"address:0xabc\" })"
+            )
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("fullscreen 1").as_deref(),
+            Some("hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\" })")
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("fullscreen 2").as_deref(),
+            Some("hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"toggle\" })")
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("focuswindow address:0xabc").as_deref(),
+            Some("hl.dsp.focus({ window = \"address:0xabc\" })")
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("layoutmsg preselect r").as_deref(),
+            Some("hl.dsp.layout(\"preselect r\")")
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("layoutmsg splitratio 1.40 exact").as_deref(),
+            Some("hl.dsp.layout(\"splitratio 1.40 exact\")")
+        );
     }
 }

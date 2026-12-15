@@ -70,6 +70,29 @@ pub fn filter_profiles_by_config(
     }
 }
 
+/// Filter profiles to only include those targeting `workspace`.
+///
+/// A profile's target workspace is resolved from `profile_workspaces`,
+/// falling back to `default_workspace` (or `1` if unset) — matching restore.
+pub fn filter_profiles_by_workspace(
+    profiles: Vec<BraveProfile>,
+    profile_workspaces: Option<&HashMap<String, i32>>,
+    default_workspace: Option<i32>,
+    workspace: i32,
+) -> Vec<BraveProfile> {
+    let default_ws = default_workspace.unwrap_or(1);
+    profiles
+        .into_iter()
+        .filter(|p| {
+            let target_ws = profile_workspaces
+                .and_then(|m| m.get(&p.directory))
+                .copied()
+                .unwrap_or(default_ws);
+            target_ws == workspace
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +181,41 @@ mod tests {
         ];
         let filtered = filter_profiles_by_config(profiles, None);
         assert_eq!(filtered.len(), 2);
+    }
+
+    #[test]
+    fn test_filter_profiles_by_workspace_keeps_matching() {
+        let profiles = vec![
+            BraveProfile {
+                directory: "Default".to_string(),
+                name: "Credifit".to_string(),
+            },
+            BraveProfile {
+                directory: "Profile 1".to_string(),
+                name: "LinkPJ".to_string(),
+            },
+            BraveProfile {
+                directory: "Profile 2".to_string(),
+                name: "Other".to_string(),
+            },
+        ];
+        let mappings = HashMap::from([("Default".to_string(), 1), ("Profile 1".to_string(), 6)]);
+        let filtered = filter_profiles_by_workspace(profiles, Some(&mappings), Some(1), 6);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].directory, "Profile 1");
+    }
+
+    #[test]
+    fn test_filter_profiles_by_workspace_uses_default_workspace() {
+        let profiles = vec![BraveProfile {
+            directory: "Profile 9".to_string(),
+            name: "Unmapped".to_string(),
+        }];
+        let mappings = HashMap::from([("Default".to_string(), 1)]);
+        let matching =
+            filter_profiles_by_workspace(profiles.clone(), Some(&mappings), Some(3), 3);
+        assert_eq!(matching.len(), 1);
+        let non_matching = filter_profiles_by_workspace(profiles, Some(&mappings), Some(3), 2);
+        assert!(non_matching.is_empty());
     }
 }

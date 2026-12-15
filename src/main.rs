@@ -12,7 +12,7 @@ use hyprflow::session::{
 #[command(
     name = "hyprflow",
     version,
-    about = "Save and restore Hyprland sessions"
+    about = "Save and restore Hyprland window sessions (full session or single workspace)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -25,15 +25,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Save current session
+    /// Save current session (all workspaces, or a single workspace with --workspace)
+    #[command(
+        long_about = "Save the current Hyprland session.\n\nBy default, windows across all workspaces are saved. Pass -w/--workspace <ID> to save only a single workspace; the saved session stores the workspace ID so `hyprflow restore` restores it back to that workspace automatically.",
+        after_help = "Examples:\n  hyprflow save                    Save all workspaces as \"latest\"\n  hyprflow save work               Save all workspaces as \"work\"\n  hyprflow save work -w 2          Save only workspace 2 as \"work\"\n  hyprflow save -w 2 --force work  Overwrite \"work\" with workspace 2"
+    )]
     Save {
         /// Session name (default: "latest")
         name: Option<String>,
         /// Overwrite without prompt
         #[arg(short, long)]
         force: bool,
+        /// Only save windows on this workspace ID (negative IDs supported for special workspaces)
+        #[arg(
+            short = 'w',
+            visible_short_alias = 'W',
+            long,
+            value_name = "ID",
+            allow_hyphen_values = true
+        )]
+        workspace: Option<i32>,
     },
-    /// Restore a saved session
+    /// Restore a saved session (full session or single-workspace session)
+    #[command(
+        long_about = "Restore a saved Hyprland session.\n\nSingle-workspace sessions saved with `hyprflow save --workspace <ID>` contain their workspace ID in the session file and restore only that workspace automatically."
+    )]
     Restore {
         /// Session name (default: "latest")
         name: Option<String>,
@@ -76,7 +92,11 @@ fn main() {
     let sessions_dir = sessions_dir();
 
     match cli.command {
-        Commands::Save { name, force } => {
+        Commands::Save {
+            name,
+            force,
+            workspace,
+        } => {
             let name = name.unwrap_or_else(|| config.general.default_session.clone());
 
             if !force && session_exists(&name, &sessions_dir) && name != "latest" {
@@ -90,12 +110,19 @@ fn main() {
             let hyprctl = RealHyprctl;
             let process_info = RealProcessInfo;
 
-            match capture_session(&name, &hyprctl, &process_info, &config) {
+            match capture_session(&name, &hyprctl, &process_info, &config, workspace) {
                 Ok(session) => {
                     let client_count = session.clients.len();
                     match save_session(&session, &sessions_dir) {
                         Ok(()) => {
-                            println!("Saved session '{}' ({} windows)", name, client_count);
+                            if let Some(ws) = workspace {
+                                println!(
+                                    "Saved session '{}' ({} windows, workspace {})",
+                                    name, client_count, ws
+                                );
+                            } else {
+                                println!("Saved session '{}' ({} windows)", name, client_count);
+                            }
                             if cli.verbose {
                                 for c in &session.clients {
                                     println!("  ws={} {} — {}", c.workspace, c.class, c.title);
@@ -224,16 +251,21 @@ fn main() {
                 } else {
                     println!("Saved sessions:");
                     for s in sessions {
+                        let ws_tag = s
+                            .workspace
+                            .map(|ws| format!(" [ws={ws}]"))
+                            .unwrap_or_default();
                         let tag = if s.name.starts_with("autosave-") {
                             " [auto]"
                         } else {
                             ""
                         };
                         println!(
-                            "  {} — {} windows ({}){}",
+                            "  {} — {} windows ({}){}{}",
                             s.name,
                             s.client_count,
                             s.created_at.format("%Y-%m-%d %H:%M"),
+                            ws_tag,
                             tag
                         );
                     }
@@ -350,7 +382,7 @@ fn main() {
                 let process_info = RealProcessInfo;
                 let name = hyprflow::session::autosave_name_now();
 
-                match capture_session(&name, &hyprctl, &process_info, &config) {
+                match capture_session(&name, &hyprctl, &process_info, &config, None) {
                     Ok(session) => {
                         let client_count = session.clients.len();
                         if let Err(e) = save_session(&session, &sessions_dir) {
@@ -409,6 +441,38 @@ fn main() {
                     println!("To disable: hyprflow autosave --uninstall");
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_save_workspace_flags_parse() {
+        for args in [
+            vec!["hyprflow", "save", "dev", "--workspace", "21"],
+            vec!["hyprflow", "save", "dev", "-w", "21"],
+            vec!["hyprflow", "save", "dev", "-W", "21"],
+            vec!["hyprflow", "save", "-W", "21", "dev"],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("should parse workspace flag");
+            match cli.command {
+                Commands::Save {
+                    name, workspace, ..
+                } => {
+                    assert_eq!(name.as_deref(), Some("dev"));
+                    assert_eq!(workspace, Some(21));
+                }
+                _ => panic!("expected Save command"),
+            }
+        }
+
+        let cli = Cli::try_parse_from(["hyprflow", "save", "-W", "-99"]).unwrap();
+        match cli.command {
+            Commands::Save { workspace, .. } => assert_eq!(workspace, Some(-99)),
+            _ => panic!("expected Save command"),
         }
     }
 }

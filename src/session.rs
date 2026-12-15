@@ -14,6 +14,8 @@ pub struct Session {
     pub name: String,
     pub created_at: DateTime<Utc>,
     pub hyprland_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<i32>,
     pub monitors: Vec<Monitor>,
     pub clients: Vec<SessionClient>,
     #[serde(default)]
@@ -70,6 +72,7 @@ pub struct SessionSummary {
     pub name: String,
     pub created_at: DateTime<Utc>,
     pub client_count: usize,
+    pub workspace: Option<i32>,
 }
 
 pub fn save_session(session: &Session, sessions_dir: &Path) -> Result<(), SessionError> {
@@ -104,6 +107,7 @@ pub fn list_sessions(sessions_dir: &Path) -> Result<Vec<SessionSummary>, Session
                         name: session.name.clone(),
                         created_at: session.created_at,
                         client_count: session.clients.len(),
+                        workspace: session.workspace,
                     });
                 }
             }
@@ -230,6 +234,7 @@ mod tests {
                 .unwrap()
                 .with_timezone(&Utc),
             hyprland_version: "0.47.0".to_string(),
+            workspace: None,
             monitors: vec![Monitor {
                 name: "DP-4".to_string(),
                 width: 2560,
@@ -290,6 +295,7 @@ mod tests {
             name: name.to_string(),
             created_at: Utc::now(),
             hyprland_version: "0.54.1".to_string(),
+            workspace: None,
             monitors: vec![],
             clients: vec![SessionClient {
                 class: "kitty".to_string(),
@@ -319,6 +325,7 @@ mod tests {
                 .unwrap()
                 .with_timezone(&Utc),
             hyprland_version: "0.54.1".to_string(),
+            workspace: None,
             monitors: vec![],
             clients: vec![],
             brave_profiles: vec![
@@ -360,6 +367,50 @@ mod tests {
             0,
             "missing brave_profiles field should default to empty vec"
         );
+        assert_eq!(
+            session.workspace, None,
+            "missing workspace field should default to None"
+        );
+    }
+
+    #[test]
+    fn test_session_roundtrip_with_workspace() {
+        let mut session = make_test_session("ws-4");
+        session.workspace = Some(4);
+
+        let json = serde_json::to_string(&session).expect("serialization failed");
+        assert!(
+            json.contains("\"workspace\":4"),
+            "workspace field should be serialized when Some; got: {json}"
+        );
+
+        let restored: Session = serde_json::from_str(&json).expect("deserialization failed");
+        assert_eq!(restored.workspace, Some(4));
+    }
+
+    #[test]
+    fn test_session_omits_workspace_when_none() {
+        let session = make_test_session("full");
+        let json = serde_json::to_string(&session).expect("serialization failed");
+        assert!(
+            !json.contains("\"workspace\":null"),
+            "workspace field should be omitted when None; got: {json}"
+        );
+    }
+
+    #[test]
+    fn test_list_sessions_includes_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws_session = make_test_session("ws2");
+        ws_session.workspace = Some(2);
+        save_session(&ws_session, dir.path()).unwrap();
+        save_session(&make_test_session("all"), dir.path()).unwrap();
+
+        let list = list_sessions(dir.path()).unwrap();
+        let ws2 = list.iter().find(|s| s.name == "ws2").unwrap();
+        let all = list.iter().find(|s| s.name == "all").unwrap();
+        assert_eq!(ws2.workspace, Some(2));
+        assert_eq!(all.workspace, None);
     }
 
     #[test]

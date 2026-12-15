@@ -7,6 +7,7 @@ When you reboot or after a power loss, hyprflow restores your applications to th
 ## Features
 
 - **Save** current session — captures all windows, positions, workspaces, and monitor layout
+- **Single-workspace sessions** — save and restore just one workspace by ID (`-w` / `-W` / `--workspace`)
 - **Restore** saved session — relaunches apps and positions them precisely
 - **Kitty terminal support** — restores working directory + shows hint of last command
 - **Smart filtering** — ignores transient windows (Waybar, Wofi, popups)
@@ -34,19 +35,21 @@ yay -S hyprflow
 
 ```bash
 # Save current session
-hyprflow save              # saves as "latest"
-hyprflow save work         # saves as "work"
+hyprflow save                    # saves as "latest"
+hyprflow save work               # saves as "work"
+hyprflow save work --workspace 2 # saves only workspace 2 as "work"
+hyprflow save -w 2               # saves only workspace 2 as "latest" (or -W 2)
 
 # Restore a session
-hyprflow restore           # restores "latest"
-hyprflow restore work      # restores "work"
-hyprflow restore --dry-run # preview without executing
+hyprflow restore                # restores "latest"
+hyprflow restore work           # restores "work" (restores only its workspace if saved with -w)
+hyprflow restore --dry-run      # preview without executing
 hyprflow restore --max-age 24h  # skip if session older than 24h
 hyprflow restore --on-login     # print exec-once line for hyprland.conf
 
 # Manage sessions
-hyprflow list              # list all saved sessions
-hyprflow delete work       # delete a session
+hyprflow list                   # list all saved sessions (shows [ws=<ID>] for single-workspace saves)
+hyprflow delete work            # delete a session
 
 # Show config
 hyprflow config
@@ -81,6 +84,34 @@ hint_template = "# Last: {last_command}\n# Dir: {cwd}"
 [apps.brave-browser]
 binary = "brave"
 ```
+
+### Single-Workspace Sessions
+
+To save only the windows on a specific Hyprland workspace, pass `--workspace <ID>` (or `-w <ID>` / `-W <ID>`) to `hyprflow save`:
+
+```bash
+# Save only workspace 2 as "dev"
+hyprflow save dev --workspace 2
+hyprflow save dev -w 2
+hyprflow save dev -W 2
+
+# Overwrite an existing workspace session
+hyprflow save dev -w 2 --force
+
+# Special workspaces (negative IDs) are also supported
+hyprflow save scratch -w -99
+
+# List sessions (single-workspace sessions are tagged with [ws=<ID>])
+hyprflow list
+
+# Restore — no workspace flag needed; the saved file records the workspace ID
+hyprflow restore dev
+```
+
+When saving a single workspace:
+- Only windows on that workspace ID are captured (ignored classes still apply).
+- If Brave profile support is configured, only Brave profiles mapped to that workspace are saved and restored.
+- The saved session JSON stores `"workspace": <ID>`, and `hyprflow restore` restores those windows directly back to that workspace without touching other workspaces.
 
 ### Brave Profile Support
 
@@ -151,7 +182,7 @@ Sessions are stored as JSON files in `~/.local/share/hyprflow/sessions/`.
 
 ## How it works
 
-**Save:** Captures window state via `hyprctl clients -j`, reads terminal CWD from `/proc`, and serializes to JSON.
+**Save:** Captures window state via `hyprctl clients -j` (optionally filtered to a single `--workspace` ID), resolves app executables via config / `$PATH` / `/proc/<pid>/exe`, reads terminal CWD from `/proc`, and serializes to JSON.
 
 **Restore:** Launches apps sequentially, polls for new windows via address diff, then positions each window using `hyprctl dispatch` with exact pixel coordinates.
 
