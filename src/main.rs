@@ -5,7 +5,7 @@ use hyprflow::hyprctl::RealHyprctl;
 use hyprflow::process::RealProcessInfo;
 use hyprflow::restore::restore_session;
 use hyprflow::session::{
-    delete_session, list_sessions, load_session, save_session, session_exists,
+    delete_session, list_sessions, load_session, save_session, session_exists, WorkspaceSpec,
 };
 
 #[derive(Parser)]
@@ -25,10 +25,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Save current session (all workspaces, or a single workspace with --workspace)
+    /// Save current session (all workspaces, or a single monitor+workspace with --workspace)
     #[command(
-        long_about = "Save the current Hyprland session.\n\nBy default, windows across all workspaces are saved. Pass -w/--workspace <ID> to save only a single workspace; the saved session stores the workspace ID so `hyprflow restore` restores it back to that workspace automatically.",
-        after_help = "Examples:\n  hyprflow save                    Save all workspaces as \"latest\"\n  hyprflow save work               Save all workspaces as \"work\"\n  hyprflow save work -w 2          Save only workspace 2 as \"work\"\n  hyprflow save -w 2 --force work  Overwrite \"work\" with workspace 2"
+        long_about = "Save the current Hyprland session.\n\nBy default, windows across all workspaces are saved. Pass -w/--workspace <MONITOR>:<ID> to save only windows on that monitor and workspace ID (e.g. DP-3:11).",
+        after_help = "Examples:\n  hyprflow save                           Save all workspaces as \"latest\"\n  hyprflow save work                      Save all workspaces as \"work\"\n  hyprflow save ws-DP-3-1 -w DP-3:11      Save workspace 11 on DP-3\n  hyprflow save -w HDMI-A-1:21 -f ws-tv-1 Overwrite with workspace 21 on HDMI-A-1"
     )]
     Save {
         /// Session name (default: "latest")
@@ -36,23 +36,30 @@ enum Commands {
         /// Overwrite without prompt
         #[arg(short, long)]
         force: bool,
-        /// Only save windows on this workspace ID (negative IDs supported for special workspaces)
+        /// Only save windows on this monitor and workspace ID (<MONITOR>:<ID>, e.g. DP-3:11)
         #[arg(
             short = 'w',
             visible_short_alias = 'W',
             long,
-            value_name = "ID",
-            allow_hyphen_values = true
+            value_name = "MONITOR:ID"
         )]
-        workspace: Option<i32>,
+        workspace: Option<WorkspaceSpec>,
     },
     /// Restore a saved session (full session or single-workspace session)
     #[command(
-        long_about = "Restore a saved Hyprland session.\n\nSingle-workspace sessions saved with `hyprflow save --workspace <ID>` contain their workspace ID in the session file and restore only that workspace automatically."
+        long_about = "Restore a saved Hyprland session.\n\nPass -w/--workspace <MONITOR>:<ID> to restore a workspace session onto a specific monitor and target workspace ID (remapping saved windows when monitor IDs change)."
     )]
     Restore {
         /// Session name (default: "latest")
         name: Option<String>,
+        /// Target monitor and workspace ID to restore into (<MONITOR>:<ID>, e.g. DP-3:11)
+        #[arg(
+            short = 'w',
+            visible_short_alias = 'W',
+            long,
+            value_name = "MONITOR:ID"
+        )]
+        workspace: Option<WorkspaceSpec>,
         /// Preview without executing
         #[arg(short, long)]
         dry_run: bool,
@@ -110,12 +117,12 @@ fn main() {
             let hyprctl = RealHyprctl;
             let process_info = RealProcessInfo;
 
-            match capture_session(&name, &hyprctl, &process_info, &config, workspace) {
+            match capture_session(&name, &hyprctl, &process_info, &config, workspace.as_ref()) {
                 Ok(session) => {
                     let client_count = session.clients.len();
                     match save_session(&session, &sessions_dir) {
                         Ok(()) => {
-                            if let Some(ws) = workspace {
+                            if let Some(ref ws) = workspace {
                                 println!(
                                     "Saved session '{}' ({} windows, workspace {})",
                                     name, client_count, ws
@@ -125,7 +132,10 @@ fn main() {
                             }
                             if cli.verbose {
                                 for c in &session.clients {
-                                    println!("  ws={} {} — {}", c.workspace, c.class, c.title);
+                                    println!(
+                                        "  ws={}:{} {} — {}",
+                                        c.monitor, c.workspace, c.class, c.title
+                                    );
                                 }
                             }
                         }
@@ -144,6 +154,7 @@ fn main() {
 
         Commands::Restore {
             name,
+            workspace,
             dry_run,
             max_age,
             on_login,
@@ -222,7 +233,14 @@ fn main() {
             }
 
             let hyprctl = RealHyprctl;
-            match restore_session(&session, &hyprctl, &config, dry_run, cli.verbose) {
+            match restore_session(
+                &session,
+                &hyprctl,
+                &config,
+                dry_run,
+                cli.verbose,
+                workspace.as_ref(),
+            ) {
                 Ok(report) => {
                     if dry_run {
                         println!("Dry run for session '{}':", session.name);
@@ -251,10 +269,11 @@ fn main() {
                 } else {
                     println!("Saved sessions:");
                     for s in sessions {
-                        let ws_tag = s
-                            .workspace
-                            .map(|ws| format!(" [ws={ws}]"))
-                            .unwrap_or_default();
+                        let ws_tag = match (&s.monitor, s.workspace) {
+                            (Some(mon), Some(ws)) => format!(" [ws={mon}:{ws}]"),
+                            (None, Some(ws)) => format!(" [ws={ws}]"),
+                            _ => String::new(),
+                        };
                         let tag = if s.name.starts_with("autosave-") {
                             " [auto]"
                         } else {
@@ -452,10 +471,10 @@ mod tests {
     #[test]
     fn test_save_workspace_flags_parse() {
         for args in [
-            vec!["hyprflow", "save", "dev", "--workspace", "21"],
-            vec!["hyprflow", "save", "dev", "-w", "21"],
-            vec!["hyprflow", "save", "dev", "-W", "21"],
-            vec!["hyprflow", "save", "-W", "21", "dev"],
+            vec!["hyprflow", "save", "dev", "--workspace", "DP-3:21"],
+            vec!["hyprflow", "save", "dev", "-w", "DP-3:21"],
+            vec!["hyprflow", "save", "dev", "-W", "DP-3:21"],
+            vec!["hyprflow", "save", "-W", "DP-3:21", "dev"],
         ] {
             let cli = Cli::try_parse_from(args).expect("should parse workspace flag");
             match cli.command {
@@ -463,16 +482,49 @@ mod tests {
                     name, workspace, ..
                 } => {
                     assert_eq!(name.as_deref(), Some("dev"));
-                    assert_eq!(workspace, Some(21));
+                    assert_eq!(
+                        workspace,
+                        Some(WorkspaceSpec {
+                            monitor: "DP-3".to_string(),
+                            id: 21,
+                        })
+                    );
                 }
                 _ => panic!("expected Save command"),
             }
         }
 
-        let cli = Cli::try_parse_from(["hyprflow", "save", "-W", "-99"]).unwrap();
+        let cli = Cli::try_parse_from(["hyprflow", "save", "-W", "HDMI-A-1:-99"]).unwrap();
         match cli.command {
-            Commands::Save { workspace, .. } => assert_eq!(workspace, Some(-99)),
+            Commands::Save { workspace, .. } => assert_eq!(
+                workspace,
+                Some(WorkspaceSpec {
+                    monitor: "HDMI-A-1".to_string(),
+                    id: -99,
+                })
+            ),
             _ => panic!("expected Save command"),
+        }
+
+        // Bare numeric workspace IDs are rejected (must include monitor name).
+        assert!(Cli::try_parse_from(["hyprflow", "save", "-w", "21"]).is_err());
+
+        // Restore accepts --workspace <MONITOR>:<ID>.
+        let rcli = Cli::try_parse_from(["hyprflow", "restore", "-w", "DP-3:1", "ws-DP-3-1"]).unwrap();
+        match rcli.command {
+            Commands::Restore {
+                name, workspace, ..
+            } => {
+                assert_eq!(name.as_deref(), Some("ws-DP-3-1"));
+                assert_eq!(
+                    workspace,
+                    Some(WorkspaceSpec {
+                        monitor: "DP-3".to_string(),
+                        id: 1,
+                    })
+                );
+            }
+            _ => panic!("expected Restore command"),
         }
     }
 }

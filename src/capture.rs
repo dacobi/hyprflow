@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, Config};
 use crate::hyprctl::{HyprctlClient, HyprctlError};
 use crate::process::{ProcessError, ProcessInfoProvider};
-use crate::session::{LaunchInfo, Monitor, Session, SessionClient};
+use crate::session::{LaunchInfo, Monitor, Session, SessionClient, WorkspaceSpec};
 use chrono::Utc;
 use std::collections::HashMap;
 use std::path::Path;
@@ -21,14 +21,14 @@ pub enum CaptureError {
 /// Capture the current Hyprland session state into a [`Session`].
 ///
 /// All windows whose class appears in `config.filters.ignore_classes` are
-/// excluded from the returned session. When `workspace` is `Some(id)`, only
-/// windows on that workspace ID are captured.
+/// excluded from the returned session. When `workspace` is `Some(spec)`, only
+/// windows matching both `spec.id` and `spec.monitor` are captured.
 pub fn capture_session(
     name: &str,
     hyprctl: &dyn HyprctlClient,
     process_info: &dyn ProcessInfoProvider,
     config: &Config,
-    workspace: Option<i32>,
+    workspace: Option<&WorkspaceSpec>,
 ) -> Result<Session, CaptureError> {
     let raw_clients = hyprctl.get_clients()?;
     let raw_monitors = hyprctl.get_monitors()?;
@@ -57,7 +57,13 @@ pub fn capture_session(
     let clients: Vec<SessionClient> = raw_clients
         .iter()
         .filter(|c| !config.filters.ignore_classes.contains(&c.class))
-        .filter(|c| workspace.is_none_or(|ws| c.workspace.id == ws))
+        .filter(|c| {
+            workspace.is_none_or(|spec| {
+                c.workspace.id == spec.id
+                    && monitor_map.get(&c.monitor).map(String::as_str)
+                        == Some(spec.monitor.as_str())
+            })
+        })
         .map(|c| build_session_client(c, &monitor_map, process_info, config))
         .collect();
 
@@ -69,9 +75,9 @@ pub fn capture_session(
         let brave_config = config.apps.get("brave-browser");
         let profile_ws = brave_config.and_then(|c| c.profile_workspaces.as_ref());
         let filtered = crate::brave::filter_profiles_by_config(all_profiles, profile_ws);
-        if let Some(ws) = workspace {
+        if let Some(spec) = workspace {
             let default_ws = brave_config.and_then(|c| c.default_workspace);
-            crate::brave::filter_profiles_by_workspace(filtered, profile_ws, default_ws, ws)
+            crate::brave::filter_profiles_by_workspace(filtered, profile_ws, default_ws, spec.id)
         } else {
             filtered
         }
@@ -83,7 +89,8 @@ pub fn capture_session(
         name: name.to_string(),
         created_at: Utc::now(),
         hyprland_version: version,
-        workspace,
+        workspace: workspace.map(|s| s.id),
+        monitor: workspace.map(|s| s.monitor.clone()),
         monitors,
         clients,
         brave_profiles,
@@ -689,15 +696,52 @@ mod tests {
             apps: HashMap::new(),
         };
 
-        let session = capture_session("ws2", &hyprctl, &empty_process(), &config, Some(2))
+        let spec = WorkspaceSpec {
+            monitor: "DP-1".to_string(),
+            id: 2,
+        };
+        let session = capture_session("ws2", &hyprctl, &empty_process(), &config, Some(&spec))
             .expect("capture failed");
 
         assert_eq!(session.workspace, Some(2));
+        assert_eq!(session.monitor.as_deref(), Some("DP-1"));
         assert_eq!(session.clients.len(), 2);
         assert!(session.clients.iter().all(|c| c.workspace == 2));
         let classes: Vec<&str> = session.clients.iter().map(|c| c.class.as_str()).collect();
         assert!(classes.contains(&"obsidian"));
         assert!(classes.contains(&"kitty"));
+    }
+
+    #[test]
+    fn test_capture_filters_by_monitor_and_workspace() {
+        let mut c_dp1 = make_hypr_client_on_ws("kitty", 8051, 1);
+        c_dp1.monitor = 0;
+        let mut c_dp3 = make_hypr_client_on_ws("obsidian", 8052, 1);
+        c_dp3.monitor = 1;
+        let mut mon0 = make_monitor("DP-1");
+        mon0.id = 0;
+        let mut mon1 = make_monitor("DP-3");
+        mon1.id = 1;
+
+        let hyprctl = MockHyprctl {
+            clients: vec![c_dp1, c_dp3],
+            monitors: vec![mon0, mon1],
+        };
+        let config = Config::default();
+
+        let spec = WorkspaceSpec {
+            monitor: "DP-3".to_string(),
+            id: 1,
+        };
+        let session =
+            capture_session("ws-DP-3-1", &hyprctl, &empty_process(), &config, Some(&spec))
+                .expect("capture failed");
+
+        assert_eq!(session.workspace, Some(1));
+        assert_eq!(session.monitor.as_deref(), Some("DP-3"));
+        assert_eq!(session.clients.len(), 1);
+        assert_eq!(session.clients[0].class, "obsidian");
+        assert_eq!(session.clients[0].monitor, "DP-3");
     }
 
     #[test]
@@ -719,10 +763,15 @@ mod tests {
             apps: HashMap::new(),
         };
 
-        let session = capture_session("ws2", &hyprctl, &empty_process(), &config, Some(2))
+        let spec = WorkspaceSpec {
+            monitor: "DP-1".to_string(),
+            id: 2,
+        };
+        let session = capture_session("ws2", &hyprctl, &empty_process(), &config, Some(&spec))
             .expect("capture failed");
 
         assert_eq!(session.workspace, Some(2));
+        assert_eq!(session.monitor.as_deref(), Some("DP-1"));
         assert_eq!(session.clients.len(), 1);
         assert_eq!(session.clients[0].class, "kitty");
     }
@@ -735,10 +784,15 @@ mod tests {
         };
         let config = Config::default();
 
-        let session = capture_session("ws9", &hyprctl, &empty_process(), &config, Some(9))
+        let spec = WorkspaceSpec {
+            monitor: "DP-1".to_string(),
+            id: 9,
+        };
+        let session = capture_session("ws9", &hyprctl, &empty_process(), &config, Some(&spec))
             .expect("capture failed");
 
         assert_eq!(session.workspace, Some(9));
+        assert_eq!(session.monitor.as_deref(), Some("DP-1"));
         assert!(session.clients.is_empty());
         assert!(session.brave_profiles.is_empty());
     }
@@ -758,6 +812,7 @@ mod tests {
             .expect("capture failed");
 
         assert_eq!(session.workspace, None);
+        assert_eq!(session.monitor, None);
         assert_eq!(session.clients.len(), 2);
     }
 

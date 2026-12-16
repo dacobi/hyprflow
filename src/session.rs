@@ -1,5 +1,49 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+
+// === Monitor-qualified workspace specification (<MONITOR>:<ID>) ===
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSpec {
+    pub monitor: String,
+    pub id: i32,
+}
+
+impl fmt::Display for WorkspaceSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.monitor, self.id)
+    }
+}
+
+impl FromStr for WorkspaceSpec {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some((mon, id_str)) = s.rsplit_once(':') else {
+            return Err(format!(
+                "invalid workspace spec '{s}': expected <MONITOR>:<ID> (e.g. DP-3:11)"
+            ));
+        };
+        let mon = mon.trim();
+        if mon.is_empty() {
+            return Err(format!(
+                "invalid workspace spec '{s}': monitor name cannot be empty (expected <MONITOR>:<ID>)"
+            ));
+        }
+        let id = id_str.trim().parse::<i32>().map_err(|_| {
+            format!(
+                "invalid workspace ID '{}' in '{s}': expected integer (e.g. DP-3:11)",
+                id_str.trim()
+            )
+        })?;
+        Ok(Self {
+            monitor: mon.to_string(),
+            id,
+        })
+    }
+}
 
 // === Hyprflow session structs (what we save to disk) ===
 
@@ -16,6 +60,8 @@ pub struct Session {
     pub hyprland_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
     pub monitors: Vec<Monitor>,
     pub clients: Vec<SessionClient>,
     #[serde(default)]
@@ -73,6 +119,7 @@ pub struct SessionSummary {
     pub created_at: DateTime<Utc>,
     pub client_count: usize,
     pub workspace: Option<i32>,
+    pub monitor: Option<String>,
 }
 
 pub fn save_session(session: &Session, sessions_dir: &Path) -> Result<(), SessionError> {
@@ -108,6 +155,7 @@ pub fn list_sessions(sessions_dir: &Path) -> Result<Vec<SessionSummary>, Session
                         created_at: session.created_at,
                         client_count: session.clients.len(),
                         workspace: session.workspace,
+                        monitor: session.monitor.clone(),
                     });
                 }
             }
@@ -235,6 +283,7 @@ mod tests {
                 .with_timezone(&Utc),
             hyprland_version: "0.47.0".to_string(),
             workspace: None,
+            monitor: None,
             monitors: vec![Monitor {
                 name: "DP-4".to_string(),
                 width: 2560,
@@ -296,6 +345,7 @@ mod tests {
             created_at: Utc::now(),
             hyprland_version: "0.54.1".to_string(),
             workspace: None,
+            monitor: None,
             monitors: vec![],
             clients: vec![SessionClient {
                 class: "kitty".to_string(),
@@ -326,6 +376,7 @@ mod tests {
                 .with_timezone(&Utc),
             hyprland_version: "0.54.1".to_string(),
             workspace: None,
+            monitor: None,
             monitors: vec![],
             clients: vec![],
             brave_profiles: vec![
@@ -582,5 +633,29 @@ mod tests {
         assert_eq!(obsidian.workspace.id, 3);
         assert_eq!(obsidian.focus_history_id, 2);
         assert_eq!(obsidian.pid, 5000);
+    }
+
+    #[test]
+    fn test_workspace_spec_parse_valid() {
+        let s: WorkspaceSpec = "DP-3:11".parse().unwrap();
+        assert_eq!(s.monitor, "DP-3");
+        assert_eq!(s.id, 11);
+        assert_eq!(s.to_string(), "DP-3:11");
+
+        let hdmi: WorkspaceSpec = "HDMI-A-1:21".parse().unwrap();
+        assert_eq!(hdmi.monitor, "HDMI-A-1");
+        assert_eq!(hdmi.id, 21);
+
+        let neg: WorkspaceSpec = "DP-2:-99".parse().unwrap();
+        assert_eq!(neg.monitor, "DP-2");
+        assert_eq!(neg.id, -99);
+    }
+
+    #[test]
+    fn test_workspace_spec_rejects_bare_numeric_or_malformed() {
+        assert!("11".parse::<WorkspaceSpec>().is_err());
+        assert!(":11".parse::<WorkspaceSpec>().is_err());
+        assert!("DP-3:".parse::<WorkspaceSpec>().is_err());
+        assert!("DP-3:abc".parse::<WorkspaceSpec>().is_err());
     }
 }

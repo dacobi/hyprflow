@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::hyprctl::{HyprctlClient, HyprctlError};
-use crate::session::{Session, SessionClient};
+use crate::session::{Session, SessionClient, WorkspaceSpec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -31,17 +31,50 @@ pub struct RestoreReport {
 /// Restore a saved [`Session`] by launching every client and positioning
 /// its window via `hyprctl dispatch`.
 ///
-/// When `dry_run` is `true` no processes are spawned and no dispatches are
-/// sent; the `details` field of the returned report lists what *would* have
-/// been executed.
+/// When `target_workspace` is `Some(spec)`, every restored client is remapped
+/// onto `spec.id` and bound to `spec.monitor` (handling monitor-index changes
+/// across boots). When `dry_run` is `true` no processes are spawned and no
+/// dispatches are sent; the `details` field of the returned report lists what
+/// *would* have been executed.
 pub fn restore_session(
     session: &Session,
     hyprctl: &dyn HyprctlClient,
     config: &Config,
     dry_run: bool,
     verbose: bool,
+    target_workspace: Option<&WorkspaceSpec>,
 ) -> Result<RestoreReport, RestoreError> {
     let mut report = RestoreReport::default();
+
+    let effective_ws_filter = target_workspace.map(|s| s.id).or(session.workspace);
+    let effective_monitor = target_workspace
+        .map(|s| s.monitor.as_str())
+        .or(session.monitor.as_deref());
+
+    let remapped_clients: Vec<SessionClient> = session
+        .clients
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            if let Some(spec) = target_workspace {
+                c.workspace = spec.id;
+                c.monitor = spec.monitor.clone();
+            }
+            c
+        })
+        .collect();
+
+    // Fetch current monitors once so we only dispatch moveworkspacetomonitor for connected outputs.
+    let connected_monitors: HashSet<String> = if !dry_run {
+        hyprctl
+            .get_monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.name)
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     // Fetch current windows once to detect already-running duplicates
     // (preserving their addresses so they can still anchor tiled splits).
@@ -66,7 +99,7 @@ pub fn restore_session(
             .brave_profiles
             .iter()
             .filter(|p| {
-                session.workspace.is_none_or(|target_ws| {
+                effective_ws_filter.is_none_or(|target_ws| {
                     let ws = brave_profile_ws
                         .and_then(|m| m.get(&p.directory))
                         .copied()
@@ -82,7 +115,7 @@ pub fn restore_session(
 
     // Group by workspace (BTreeMap gives us sorted workspace order for free).
     let mut by_workspace: BTreeMap<i32, Vec<&SessionClient>> = BTreeMap::new();
-    for client in &session.clients {
+    for client in &remapped_clients {
         by_workspace
             .entry(client.workspace)
             .or_default()
@@ -91,7 +124,17 @@ pub fn restore_session(
 
     let mut dry_run_counter = 0usize;
 
-    for (_ws, clients) in by_workspace {
+    for (ws, clients) in by_workspace {
+        if let Some(mon) = effective_monitor {
+            if dry_run {
+                report
+                    .details
+                    .push(format!("  hyprctl dispatch moveworkspacetomonitor {ws} {mon}"));
+            } else if connected_monitors.contains(mon) {
+                let _ = hyprctl.dispatch(&format!("moveworkspacetomonitor {ws} {mon}"));
+            }
+        }
+
         let mut tiled: Vec<&SessionClient> = Vec::new();
         let mut floating: Vec<&SessionClient> = Vec::new();
 
@@ -138,6 +181,15 @@ pub fn restore_session(
                 dry_run_counter: &mut dry_run_counter,
             };
             let _ = restore_one_client(client, None, &mut ctx);
+        }
+
+        // Re-bind newly created workspace to the target monitor after clients land.
+        if !dry_run {
+            if let Some(mon) = effective_monitor {
+                if connected_monitors.contains(mon) {
+                    let _ = hyprctl.dispatch(&format!("moveworkspacetomonitor {ws} {mon}"));
+                }
+            }
         }
     }
 
@@ -759,6 +811,7 @@ mod tests {
             created_at: Utc::now(),
             hyprland_version: "0.54.0".to_string(),
             workspace: None,
+            monitor: None,
             monitors: vec![],
             clients,
             brave_profiles: vec![],
@@ -836,7 +889,7 @@ mod tests {
         // The mock will never be called for dispatches in dry-run mode.
         let mock = MockHyprctl::new(vec![]);
 
-        let report = restore_session(&session, &mock, &config, true, true).unwrap();
+        let report = restore_session(&session, &mock, &config, true, true, None).unwrap();
 
         // Dry-run should count the client as "restored" and emit detail lines.
         assert_eq!(report.restored, 1);
@@ -1034,7 +1087,7 @@ mod tests {
         let config = Config::default();
         let mock = MockHyprctl::new(vec![]);
 
-        let report = restore_session(&session, &mock, &config, false, false).unwrap();
+        let report = restore_session(&session, &mock, &config, false, false, None).unwrap();
 
         assert_eq!(report.skipped, 1, "missing binary should be skipped");
         assert_eq!(report.restored, 0);
@@ -1090,7 +1143,7 @@ mod tests {
         let session = make_session(vec![client]);
         let config = Config::default();
 
-        let report = restore_session(&session, &mock, &config, false, true).unwrap();
+        let report = restore_session(&session, &mock, &config, false, true, None).unwrap();
 
         assert_eq!(report.skipped, 1, "duplicate should be skipped");
         assert_eq!(report.restored, 0);
@@ -1145,7 +1198,7 @@ mod tests {
         let session = make_session(vec![client]);
         let config = Config::default();
 
-        let report = restore_session(&session, &mock, &config, true, true).unwrap();
+        let report = restore_session(&session, &mock, &config, true, true, None).unwrap();
 
         assert_eq!(report.restored, 1, "dry-run should not skip duplicates");
         assert_eq!(report.skipped, 0);
@@ -1216,7 +1269,7 @@ mod tests {
         let session = make_session(clients);
         let config = Config::default();
 
-        let report = restore_session(&session, &mock, &config, false, true).unwrap();
+        let report = restore_session(&session, &mock, &config, false, true, None).unwrap();
 
         // 2 skipped as duplicates, 1 skipped as binary-not-found → total 3.
         assert_eq!(
@@ -1266,6 +1319,7 @@ mod tests {
             created_at: Utc::now(),
             hyprland_version: "0.54.1".to_string(),
             workspace: None,
+            monitor: None,
             monitors: vec![],
             clients: vec![
                 make_client(
@@ -1337,7 +1391,7 @@ mod tests {
         };
 
         let mock = MockHyprctl::new(vec![]);
-        let report = restore_session(&session, &mock, &config, true, true).unwrap();
+        let report = restore_session(&session, &mock, &config, true, true, None).unwrap();
 
         // 2 profiles restored + 1 kitty = 3 restored
         assert_eq!(
@@ -1387,6 +1441,7 @@ mod tests {
             created_at: Utc::now(),
             hyprland_version: "0.54.1".to_string(),
             workspace: None,
+            monitor: None,
             monitors: vec![],
             clients: vec![],
             brave_profiles: vec![BraveProfile {
@@ -1417,7 +1472,7 @@ mod tests {
         };
 
         let mock = MockHyprctl::new(vec![]);
-        let report = restore_session(&session, &mock, &config, true, true).unwrap();
+        let report = restore_session(&session, &mock, &config, true, true, None).unwrap();
 
         assert_eq!(report.restored, 1);
         // Should use default_workspace=3 since "Profile 9" has no mapping
@@ -1438,6 +1493,7 @@ mod tests {
             created_at: Utc::now(),
             hyprland_version: "0.54.1".to_string(),
             workspace: None,
+            monitor: None,
             monitors: vec![],
             clients: vec![make_client(
                 "brave-browser",
@@ -1455,7 +1511,7 @@ mod tests {
 
         let config = Config::default();
         let mock = MockHyprctl::new(vec![]);
-        let report = restore_session(&session, &mock, &config, true, true).unwrap();
+        let report = restore_session(&session, &mock, &config, true, true, None).unwrap();
 
         // Without profiles, brave windows are restored individually
         assert_eq!(report.restored, 1);
@@ -1474,6 +1530,7 @@ mod tests {
             created_at: Utc::now(),
             hyprland_version: "0.54.1".to_string(),
             workspace: Some(6),
+            monitor: Some("DP-1".to_string()),
             monitors: vec![],
             clients: vec![
                 make_client(
@@ -1534,7 +1591,7 @@ mod tests {
         };
 
         let mock = MockHyprctl::new(vec![]);
-        let report = restore_session(&session, &mock, &config, true, true).unwrap();
+        let report = restore_session(&session, &mock, &config, true, true, None).unwrap();
 
         assert_eq!(report.restored, 2, "should restore Profile 1 + kitty");
         assert!(report.details.iter().any(|d| d.contains("LinkPJ")));
@@ -1666,7 +1723,7 @@ mod tests {
         ]);
 
         let mock = MockHyprctl::new(vec![]);
-        let report = restore_session(&session, &mock, &Config::default(), true, true).unwrap();
+        let report = restore_session(&session, &mock, &Config::default(), true, true, None).unwrap();
 
         assert_eq!(report.restored, 4);
         let preselect_r_count = report
@@ -1683,6 +1740,50 @@ mod tests {
             (preselect_r_count == 1 && preselect_d_count == 2)
                 || (preselect_r_count == 2 && preselect_d_count == 1),
             "quad dry-run must emit 1x+2x orthogonal preselects; got r={preselect_r_count}, d={preselect_d_count}, details: {:?}",
+            report.details
+        );
+    }
+
+    #[test]
+    fn test_restore_remaps_workspace_and_monitor_dry_run() {
+        let mut session = make_session(vec![make_client(
+            "kitty",
+            11,
+            [0, 0],
+            [800, 600],
+            false,
+            0,
+            "kitty",
+            vec![],
+            None,
+        )]);
+        session.workspace = Some(11);
+        session.monitor = Some("DP-3".to_string());
+
+        let target = WorkspaceSpec {
+            monitor: "DP-3".to_string(),
+            id: 1,
+        };
+        let mock = MockHyprctl::new(vec![]);
+        let report =
+            restore_session(&session, &mock, &Config::default(), true, true, Some(&target))
+                .unwrap();
+
+        assert_eq!(report.restored, 1);
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|d| d.contains("moveworkspacetomonitor 1 DP-3")),
+            "should bind remapped workspace to target monitor; got: {:?}",
+            report.details
+        );
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|d| d.contains("movetoworkspacesilent 1,address:0xNEW")),
+            "should remap client from saved ws=11 to target ws=1; got: {:?}",
             report.details
         );
     }

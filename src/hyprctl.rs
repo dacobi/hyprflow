@@ -183,6 +183,16 @@ pub fn legacy_to_lua_dispatch(args: &str) -> Option<String> {
                 Some(format!("hl.dsp.layout({})", lua_quote(rest)))
             }
         }
+        "moveworkspacetomonitor" => {
+            let mut parts = rest.split_whitespace();
+            let ws = parts.next()?;
+            let mon = parts.next()?;
+            Some(format!(
+                "hl.dsp.workspace.move({{ workspace = {}, monitor = {} }})",
+                format_lua_workspace(ws),
+                lua_quote(mon)
+            ))
+        }
         _ => None,
     }
 }
@@ -437,6 +447,10 @@ mod tests {
         assert_eq!(
             legacy_to_lua_dispatch("layoutmsg splitratio 1.40 exact").as_deref(),
             Some("hl.dsp.layout(\"splitratio 1.40 exact\")")
+        );
+        assert_eq!(
+            legacy_to_lua_dispatch("moveworkspacetomonitor 11 DP-3").as_deref(),
+            Some("hl.dsp.workspace.move({ workspace = 11, monitor = \"DP-3\" })")
         );
     }
 }

@@ -68,14 +68,21 @@ fn test_autosave_help() {
 }
 
 #[test]
-fn test_save_help_shows_workspace_option() {
+fn test_save_and_restore_help_show_workspace_option() {
     assert_cmd::cargo::cargo_bin_cmd!("hyprflow")
         .args(["save", "--help"])
         .assert()
         .success()
         .stdout(predicate::str::contains("--workspace"))
-        .stdout(predicate::str::contains("-w"))
+        .stdout(predicate::str::contains("MONITOR:ID"))
         .stdout(predicate::str::contains("[aliases: -W]"));
+
+    assert_cmd::cargo::cargo_bin_cmd!("hyprflow")
+        .args(["restore", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--workspace"))
+        .stdout(predicate::str::contains("MONITOR:ID"));
 }
 
 #[test]
@@ -85,17 +92,18 @@ fn test_cli_list_and_restore_single_workspace_session() {
     std::fs::create_dir_all(&sessions_dir).unwrap();
 
     let session_json = r#"{
-        "name": "ws2",
+        "name": "ws-DP-3-1",
         "created_at": "2026-03-08T10:00:00Z",
         "hyprland_version": "0.54.1",
-        "workspace": 2,
+        "workspace": 11,
+        "monitor": "DP-3",
         "monitors": [],
         "clients": [
             {
                 "class": "kitty",
                 "title": "shell",
-                "workspace": 2,
-                "monitor": "DP-1",
+                "workspace": 11,
+                "monitor": "DP-3",
                 "at": [0, 0],
                 "size": [800, 600],
                 "floating": false,
@@ -110,21 +118,22 @@ fn test_cli_list_and_restore_single_workspace_session() {
         ],
         "brave_profiles": []
     }"#;
-    std::fs::write(sessions_dir.join("ws2.json"), session_json).unwrap();
+    std::fs::write(sessions_dir.join("ws-DP-3-1.json"), session_json).unwrap();
 
     assert_cmd::cargo::cargo_bin_cmd!("hyprflow")
         .arg("list")
         .env("XDG_DATA_HOME", tmp.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains("ws2"))
-        .stdout(predicate::str::contains("[ws=2]"));
+        .stdout(predicate::str::contains("ws-DP-3-1"))
+        .stdout(predicate::str::contains("[ws=DP-3:11]"));
 
     assert_cmd::cargo::cargo_bin_cmd!("hyprflow")
-        .args(["restore", "ws2", "--dry-run"])
+        .args(["restore", "-w", "DP-3:1", "ws-DP-3-1", "--dry-run"])
         .env("XDG_DATA_HOME", tmp.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains("ws=2 kitty"))
-        .stdout(predicate::str::contains("movetoworkspacesilent 2,address:0xNEW"));
+        .stdout(predicate::str::contains("moveworkspacetomonitor 1 DP-3"))
+        .stdout(predicate::str::contains("ws=1 kitty"))
+        .stdout(predicate::str::contains("movetoworkspacesilent 1,address:0xNEW"));
 }
