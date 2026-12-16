@@ -711,13 +711,87 @@ fn restore_single_client(
 
 // ── Command builders (pure functions, unit-testable) ─────────────────────────
 
+/// Returns the flag needed to force single-instance browsers and editors to
+/// open a brand-new window rather than focusing/opening a tab in an existing
+/// window on another workspace or monitor.
+fn new_window_flag(client: &SessionClient) -> Option<&'static str> {
+    let cls = client.class.to_ascii_lowercase();
+    let bin = std::path::Path::new(&client.launch.command)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&client.launch.command)
+        .to_ascii_lowercase();
+
+    const NEW_WINDOW_APPS: &[&str] = &[
+        // Chromium-family browsers
+        "google-chrome",
+        "google-chrome-stable",
+        "google-chrome-beta",
+        "google-chrome-unstable",
+        "chromium",
+        "chromium-browser",
+        "brave-browser",
+        "brave",
+        "vivaldi-stable",
+        "vivaldi",
+        "vivaldi-flatpak",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "opera",
+        // Firefox-family browsers
+        "firefox",
+        "firefox-developer-edition",
+        "firefox-nightly",
+        "librewolf",
+        "zen",
+        "zen-browser",
+        "zen-alpha",
+        "floorp",
+        "waterfox",
+        // Electron / multi-window editors
+        "code",
+        "code-oss",
+        "code-url-handler",
+        "vscodium",
+        "codium",
+        "cursor",
+        "windsurf",
+        "antigravity",
+    ];
+
+    const DASH_N_APPS: &[&str] = &["sublime_text", "subl", "zed", "dev.zed.zed", "zeditor"];
+
+    if NEW_WINDOW_APPS.iter().any(|&a| a == cls || a == bin) {
+        return Some("--new-window");
+    }
+    if DASH_N_APPS.iter().any(|&a| a == cls || a == bin) {
+        return Some("-n");
+    }
+    None
+}
+
 /// Build the argv vector used to spawn `client`'s application.
 ///
 /// For `kitty` windows that carry a `hint` (e.g. the last shell command),
 /// we append `-e zsh -c "<hint>; exec zsh"` so the terminal opens with
 /// that hint visible and then drops to an interactive shell.
+///
+/// For single-instance browsers and multi-window editors, injects
+/// `--new-window` (or `-n` for Sublime/Zed) unless already present so
+/// restoring opens a fresh window even if the app is already running on
+/// another workspace or monitor.
 pub fn build_launch_command(client: &SessionClient) -> Vec<String> {
     let mut cmd = vec![client.launch.command.clone()];
+    if let Some(flag) = new_window_flag(client) {
+        let already = client
+            .launch
+            .args
+            .iter()
+            .any(|a| a == flag || a == "--new-window" || a == "-n");
+        if !already {
+            cmd.push(flag.to_string());
+        }
+    }
     cmd.extend(client.launch.args.clone());
 
     if client.class == "kitty" {
@@ -967,26 +1041,68 @@ mod tests {
     #[test]
     fn test_build_launch_command_generic() {
         let client = make_client(
-            "brave-browser",
+            "obsidian",
             1,
             [0, 0],
             [1280, 800],
             false,
             0,
-            "brave-browser",
-            vec!["--profile-directory=Default".to_string()],
+            "obsidian",
+            vec!["--vault=notes".to_string()],
             None,
         );
 
         let cmd = build_launch_command(&client);
 
-        assert_eq!(cmd[0], "brave-browser");
-        assert_eq!(cmd[1], "--profile-directory=Default");
+        assert_eq!(cmd[0], "obsidian");
+        assert_eq!(cmd[1], "--vault=notes");
         assert_eq!(
             cmd.len(),
             2,
-            "no extra args should be appended for non-kitty"
+            "no extra args should be appended for generic apps"
         );
+    }
+
+    #[test]
+    fn test_build_launch_command_injects_new_window_for_browsers_and_editors() {
+        let chrome = make_client(
+            "google-chrome",
+            1,
+            [0, 0],
+            [1280, 800],
+            false,
+            0,
+            "google-chrome",
+            vec!["--profile-directory=Profile 1".to_string()],
+            None,
+        );
+        assert_eq!(
+            build_launch_command(&chrome),
+            vec!["google-chrome", "--new-window", "--profile-directory=Profile 1"]
+        );
+
+        // Does not duplicate --new-window when already present.
+        let chrome_dup = make_client(
+            "google-chrome",
+            1,
+            [0, 0],
+            [1280, 800],
+            false,
+            0,
+            "google-chrome",
+            vec!["--new-window".to_string()],
+            None,
+        );
+        assert_eq!(
+            build_launch_command(&chrome_dup),
+            vec!["google-chrome", "--new-window"]
+        );
+
+        let firefox = make_client("firefox", 1, [0, 0], [1280, 800], false, 0, "firefox", vec![], None);
+        assert_eq!(build_launch_command(&firefox), vec!["firefox", "--new-window"]);
+
+        let subl = make_client("sublime_text", 1, [0, 0], [1280, 800], false, 0, "subl", vec![], None);
+        assert_eq!(build_launch_command(&subl), vec!["subl", "-n"]);
     }
 
     // ── Test: build_dispatch_commands produces correct sequence ──────────────

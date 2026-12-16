@@ -21,6 +21,9 @@ pub trait ProcessInfoProvider {
     fn get_exe(&self, pid: u32) -> Result<PathBuf, ProcessError> {
         Err(ProcessError::NotFound(pid))
     }
+    fn get_cmdline_args(&self, _pid: u32) -> Result<Vec<String>, ProcessError> {
+        Ok(vec![])
+    }
 }
 
 pub struct RealProcessInfo;
@@ -34,6 +37,18 @@ impl ProcessInfoProvider for RealProcessInfo {
         let path = std::fs::read_link(format!("/proc/{pid}/exe"))
             .map_err(|_| ProcessError::NotFound(pid))?;
         Ok(clean_exe_path(path))
+    }
+
+    fn get_cmdline_args(&self, pid: u32) -> Result<Vec<String>, ProcessError> {
+        let bytes =
+            std::fs::read(format!("/proc/{pid}/cmdline")).map_err(|_| ProcessError::NotFound(pid))?;
+        let args = bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .map(ToString::to_string)
+            .collect();
+        Ok(args)
     }
 
     fn get_children(&self, pid: u32) -> Result<Vec<ChildProcess>, ProcessError> {

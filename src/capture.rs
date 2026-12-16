@@ -175,6 +175,42 @@ fn resolve_binary(
     client.class.clone()
 }
 
+fn is_chromium_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "chromium"
+            | "chromium-browser"
+            | "brave-browser"
+            | "vivaldi-stable"
+            | "vivaldi-flatpak"
+            | "microsoft-edge"
+            | "microsoft-edge-stable"
+            | "opera"
+    )
+}
+
+fn extract_profile_directory(cmdline: &[String]) -> Option<String> {
+    let mut iter = cmdline.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--profile-directory=") {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        } else if arg == "--profile-directory" {
+            if let Some(val) = iter.next() {
+                if !val.is_empty() {
+                    return Some(val.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn build_launch_info(
     client: &crate::hyprctl::HyprClient,
     app_config: Option<&AppConfig>,
@@ -189,6 +225,14 @@ fn build_launch_info(
 
     let mut args: Vec<String> = Vec::new();
     let mut hint: Option<String> = None;
+
+    if is_chromium_class(&client.class) {
+        if let Ok(cmdline) = process_info.get_cmdline_args(client.pid) {
+            if let Some(profile) = extract_profile_directory(&cmdline) {
+                args.push(format!("--profile-directory={profile}"));
+            }
+        }
+    }
 
     if capture_cwd || capture_cmd {
         if let Ok(children) = process_info.get_children(client.pid) {
@@ -890,5 +934,30 @@ mod tests {
             simplify_exe_path(Path::new("/opt/custom/nonexistent-bin-xyz")),
             "/opt/custom/nonexistent-bin-xyz"
         );
+    }
+
+    #[test]
+    fn test_extract_profile_directory_from_cmdline() {
+        let eq_args = vec![
+            "/opt/google/chrome/chrome".to_string(),
+            "--profile-directory=Profile 2".to_string(),
+        ];
+        assert_eq!(
+            extract_profile_directory(&eq_args).as_deref(),
+            Some("Profile 2")
+        );
+
+        let split_args = vec![
+            "chromium".to_string(),
+            "--profile-directory".to_string(),
+            "Work".to_string(),
+        ];
+        assert_eq!(
+            extract_profile_directory(&split_args).as_deref(),
+            Some("Work")
+        );
+
+        let none_args = vec!["google-chrome".to_string()];
+        assert_eq!(extract_profile_directory(&none_args), None);
     }
 }
