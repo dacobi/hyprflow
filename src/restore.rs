@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::hyprctl::{HyprctlClient, HyprctlError};
 use crate::session::{Session, SessionClient, WorkspaceSpec};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -770,17 +771,120 @@ fn new_window_flag(client: &SessionClient) -> Option<&'static str> {
     None
 }
 
-/// Build the argv vector used to spawn `client`'s application.
-///
-/// For `kitty` windows that carry a `hint` (e.g. the last shell command),
-/// we append `-e zsh -c "<hint>; exec zsh"` so the terminal opens with
-/// that hint visible and then drops to an interactive shell.
-///
-/// For single-instance browsers and multi-window editors, injects
-/// `--new-window` (or `-n` for Sublime/Zed) unless already present so
-/// restoring opens a fresh window even if the app is already running on
-/// another workspace or monitor.
-pub fn build_launch_command(client: &SessionClient) -> Vec<String> {
+/// Returns the `<XDG_CONFIG_HOME>` subdirectory containing Chromium's `Local State`
+/// for Chromium-family browsers, or `None` for other applications.
+fn chromium_config_subdir(client: &SessionClient) -> Option<&'static str> {
+    let cls = client.class.to_ascii_lowercase();
+    let bin = Path::new(&client.launch.command)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&client.launch.command)
+        .to_ascii_lowercase();
+
+    for key in [bin.as_str(), cls.as_str()] {
+        let dir = match key {
+            "google-chrome" | "google-chrome-stable" => Some("google-chrome"),
+            "google-chrome-beta" => Some("google-chrome-beta"),
+            "google-chrome-unstable" => Some("google-chrome-unstable"),
+            "chromium" | "chromium-browser" | "ungoogled-chromium" => Some("chromium"),
+            "brave" | "brave-browser" | "brave-browser-stable" => {
+                Some("BraveSoftware/Brave-Browser")
+            }
+            "microsoft-edge" | "microsoft-edge-stable" => Some("microsoft-edge"),
+            "microsoft-edge-beta" => Some("microsoft-edge-beta"),
+            "microsoft-edge-dev" => Some("microsoft-edge-dev"),
+            "vivaldi" | "vivaldi-stable" | "vivaldi-flatpak" => Some("vivaldi"),
+            "vivaldi-snapshot" => Some("vivaldi-snapshot"),
+            "opera" => Some("opera"),
+            "opera-beta" => Some("opera-beta"),
+            "opera-developer" => Some("opera-developer"),
+            "thorium-browser" => Some("thorium"),
+            _ => None,
+        };
+        if dir.is_some() {
+            return dir;
+        }
+    }
+    None
+}
+
+/// Reads the last-used profile directory name (e.g. `"Default"` or `"Profile 2"`)
+/// from a Chromium `Local State` JSON file so restoring bypasses Chrome's Profile
+/// Picker on cold start and opens subsequent windows in the same profile.
+fn read_chromium_last_used_profile(local_state_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(local_state_path).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let profile = root.get("profile")?.as_object()?;
+
+    let valid: Option<HashSet<&str>> = profile
+        .get("info_cache")
+        .and_then(|v| v.as_object())
+        .filter(|m| !m.is_empty())
+        .map(|m| m.keys().map(String::as_str).collect());
+
+    let is_valid = |name: &str| {
+        !name.trim().is_empty() && valid.as_ref().is_none_or(|set| set.contains(name))
+    };
+
+    if let Some(last_used) = profile.get("last_used").and_then(|v| v.as_str()) {
+        if is_valid(last_used) {
+            return Some(last_used.to_string());
+        }
+    }
+
+    if let Some(last_active) = profile.get("last_active_profiles").and_then(|v| v.as_array()) {
+        for item in last_active {
+            if let Some(s) = item.as_str() {
+                if is_valid(s) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(set) = valid {
+        if set.contains("Default") {
+            return Some("Default".to_string());
+        }
+        let mut keys: Vec<&str> = set.into_iter().collect();
+        keys.sort_unstable();
+        return keys.first().map(|s| (*s).to_string());
+    }
+
+    None
+}
+
+fn has_chromium_profile_override(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--profile-directory"
+            || a.starts_with("--profile-directory=")
+            || a == "--incognito"
+            || a == "--guest"
+            || a == "--temp-profile"
+            || a == "--app"
+            || a.starts_with("--app=")
+            || a == "--app-id"
+            || a.starts_with("--app-id=")
+            || a == "--user-data-dir"
+            || a.starts_with("--user-data-dir=")
+    })
+}
+
+fn xdg_config_root() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg));
+        }
+    }
+    dirs::config_dir()
+}
+
+/// Build the argv vector used to spawn `client`'s application, reading Chromium
+/// `Local State` from `config_root` when resolving the default profile directory.
+fn build_launch_command_with_config_dir(
+    client: &SessionClient,
+    config_root: Option<&Path>,
+) -> Vec<String> {
     let mut cmd = vec![client.launch.command.clone()];
     if let Some(flag) = new_window_flag(client) {
         let already = client
@@ -790,6 +894,15 @@ pub fn build_launch_command(client: &SessionClient) -> Vec<String> {
             .any(|a| a == flag || a == "--new-window" || a == "-n");
         if !already {
             cmd.push(flag.to_string());
+        }
+    }
+    if let (Some(root), Some(subdir)) = (config_root, chromium_config_subdir(client)) {
+        if !has_chromium_profile_override(&client.launch.args) {
+            if let Some(profile) =
+                read_chromium_last_used_profile(&root.join(subdir).join("Local State"))
+            {
+                cmd.push(format!("--profile-directory={profile}"));
+            }
         }
     }
     cmd.extend(client.launch.args.clone());
@@ -806,6 +919,24 @@ pub fn build_launch_command(client: &SessionClient) -> Vec<String> {
     }
 
     cmd
+}
+
+/// Build the argv vector used to spawn `client`'s application.
+///
+/// For `kitty` windows that carry a `hint` (e.g. the last shell command),
+/// we append `-e zsh -c "<hint>; exec zsh"` so the terminal opens with
+/// that hint visible and then drops to an interactive shell.
+///
+/// For single-instance browsers and multi-window editors, injects
+/// `--new-window` (or `-n` for Sublime/Zed) unless already present so
+/// restoring opens a fresh window even if the app is already running on
+/// another workspace or monitor. For Chromium-family browsers without an
+/// explicit `--profile-directory`, also injects `--profile-directory=<last_used>`
+/// from `<XDG_CONFIG_HOME>/<browser>/Local State` so cold-start restores bypass
+/// Chrome's Profile Picker and restore multiple windows cleanly.
+pub fn build_launch_command(client: &SessionClient) -> Vec<String> {
+    let cfg = xdg_config_root();
+    build_launch_command_with_config_dir(client, cfg.as_deref())
 }
 
 /// Build the list of `hyprctl dispatch` argument strings that would be
@@ -1094,7 +1225,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            build_launch_command(&chrome_dup),
+            build_launch_command_with_config_dir(&chrome_dup, None),
             vec!["google-chrome", "--new-window"]
         );
 
@@ -1103,6 +1234,109 @@ mod tests {
 
         let subl = make_client("sublime_text", 1, [0, 0], [1280, 800], false, 0, "subl", vec![], None);
         assert_eq!(build_launch_command(&subl), vec!["subl", "-n"]);
+    }
+
+    #[test]
+    fn test_build_launch_command_injects_chromium_last_used_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chrome_dir = tmp.path().join("google-chrome");
+        std::fs::create_dir_all(&chrome_dir).unwrap();
+        std::fs::write(
+            chrome_dir.join("Local State"),
+            r#"{"profile":{"last_used":"Profile 2","last_active_profiles":["Default"],"info_cache":{"Default":{},"Profile 2":{}}}}"#,
+        )
+        .unwrap();
+
+        // No saved profile arg -> injects --new-window and last_used profile.
+        let chrome = make_client(
+            "google-chrome",
+            1,
+            [0, 0],
+            [1280, 800],
+            false,
+            0,
+            "google-chrome",
+            vec![],
+            None,
+        );
+        assert_eq!(
+            build_launch_command_with_config_dir(&chrome, Some(tmp.path())),
+            vec![
+                "google-chrome",
+                "--new-window",
+                "--profile-directory=Profile 2"
+            ]
+        );
+
+        // Explicit --profile-directory in saved args is preserved without duplication.
+        let chrome_explicit = make_client(
+            "google-chrome",
+            1,
+            [0, 0],
+            [1280, 800],
+            false,
+            0,
+            "google-chrome",
+            vec!["--profile-directory=Default".to_string()],
+            None,
+        );
+        assert_eq!(
+            build_launch_command_with_config_dir(&chrome_explicit, Some(tmp.path())),
+            vec![
+                "google-chrome",
+                "--new-window",
+                "--profile-directory=Default"
+            ]
+        );
+
+        // Chrome PWA (--app-id) or --incognito does not inject --profile-directory.
+        let chrome_pwa = make_client(
+            "google-chrome",
+            1,
+            [0, 0],
+            [1280, 800],
+            false,
+            0,
+            "google-chrome",
+            vec!["--app-id=abcdef".to_string()],
+            None,
+        );
+        assert_eq!(
+            build_launch_command_with_config_dir(&chrome_pwa, Some(tmp.path())),
+            vec!["google-chrome", "--new-window", "--app-id=abcdef"]
+        );
+
+        // Stale last_used falls back to last_active_profiles.
+        std::fs::write(
+            chrome_dir.join("Local State"),
+            r#"{"profile":{"last_used":"Deleted","last_active_profiles":["Default"],"info_cache":{"Default":{}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            build_launch_command_with_config_dir(&chrome, Some(tmp.path())),
+            vec![
+                "google-chrome",
+                "--new-window",
+                "--profile-directory=Default"
+            ]
+        );
+
+        // Missing Local State (e.g. Brave not configured) only injects --new-window.
+        let brave = make_client(
+            "brave-browser",
+            1,
+            [0, 0],
+            [1280, 800],
+            false,
+            0,
+            "brave",
+            vec![],
+            None,
+        );
+        assert_eq!(
+            build_launch_command_with_config_dir(&brave, Some(tmp.path())),
+            vec!["brave", "--new-window"]
+        );
     }
 
     // ── Test: build_dispatch_commands produces correct sequence ──────────────
