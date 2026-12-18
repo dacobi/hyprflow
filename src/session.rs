@@ -257,7 +257,9 @@ pub struct HyprClient {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HyprWorkspace {
+    #[serde(default)]
     pub id: i32,
+    #[serde(default)]
     pub name: String,
 }
 

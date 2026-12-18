@@ -56,6 +56,7 @@ pub fn capture_session(
 
     let clients: Vec<SessionClient> = raw_clients
         .iter()
+        .filter(|c| !c.workspace.is_special())
         .filter(|c| !config.filters.ignore_classes.contains(&c.class))
         .filter(|c| {
             workspace.is_none_or(|spec| {

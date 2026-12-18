@@ -1,6 +1,6 @@
 [package]
 name = "hyprflow"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "Save and restore Hyprland window sessions"
 license = "MIT"

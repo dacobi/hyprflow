@@ -9,8 +9,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HyprWorkspace {
+    /// Hyprland 0.55+ omits `id` on special workspaces (e.g. `special:dockmin`).
+    #[serde(default)]
     pub id: i32,
+    #[serde(default)]
     pub name: String,
+}
+
+impl HyprWorkspace {
+    /// Returns `true` when this workspace is a Hyprland special workspace
+    /// (negative/omitted ID or `special:` name prefix).
+    pub fn is_special(&self) -> bool {
+        self.id <= 0 || self.name.starts_with("special:")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -452,5 +463,33 @@ mod tests {
             legacy_to_lua_dispatch("moveworkspacetomonitor 11 DP-3").as_deref(),
             Some("hl.dsp.workspace.move({ workspace = 11, monitor = \"DP-3\" })")
         );
+    }
+
+    #[test]
+    fn test_deserialize_special_workspace_without_id() {
+        // Hyprland 0.55+ omits `id` on special workspaces such as `special:dockmin`.
+        let json = r#"[{
+            "address": "0x55826b3ccd10",
+            "at": [100, 200],
+            "size": [800, 600],
+            "workspace": {
+                "address": "special:dockmin",
+                "type": "special",
+                "name": "special:dockmin"
+            },
+            "floating": false,
+            "monitor": 2,
+            "class": "org.gnome.Console",
+            "title": "Console",
+            "pid": 12345,
+            "fullscreen": 0,
+            "focusHistoryID": 4
+        }]"#;
+        let clients: Vec<HyprClient> =
+            serde_json::from_str(json).expect("should parse special workspace without id");
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].workspace.id, 0);
+        assert_eq!(clients[0].workspace.name, "special:dockmin");
+        assert!(clients[0].workspace.is_special());
     }
 }
